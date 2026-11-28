@@ -3,7 +3,7 @@
 プレイスタイルごとに（プレイスタイルの違う譜面どうしは比べない、憲法の原則 2）:
   features   charts.parquet の譜面の特徴。DB のそのプレイスタイルの譜面の中央値を引き、四分位範囲で割る（特徴ごとに
              有限の値から。平均と標準偏差では、ごく少数の極端な値（NJS 3.4e38 など）で尺度が決まり、ふつうの譜面の
-             差が潰れる: OctantSpecs open.md F11）。極端な値は FAR に留め、距離が有限のまま遠くにあるようにする
+             差が潰れる: OctantSpecs decisions.md の 2026-11-05）。極端な値は FAR に留め、距離が有限のまま遠くにあるようにする
   strong set 得意な譜面の枠: 直近の素のクリア（速度 1.0、修飾なし。途中終了は数えない）、続いて空きがあるあいだ、
              OctantPath の前にクリアしたと PlayerData が言う譜面（`cleared` のある imported_play）をプレイの多い順に:
              PlayerData には日付がなく、そのクリアには修飾があったかもしれない。枠が埋まると、自分の新しいクリアが
@@ -20,6 +20,8 @@
 warmup = その一部、challenge = 曲線が挑戦のクリアの見込みを与える距離。
 """
 import numpy as np
+
+from .history import utc
 
 FAR = 1e6  # 標準化した特徴の上限（四分位範囲の単位）。どの許容幅よりも遠く、2 乗しても有限
 RIDGE = 1.0  # 苦手な方向の当てはめの L2 の罰: 1 つの方向だけでクリアと失敗が分かれるときも有限に保つ。どこまで信じるかは、
@@ -220,13 +222,13 @@ def estimate(db, hist, p):
         X = standardise(X)
         mine = [pl for pl in plain if db.play_styles[db.chart_pos[pl.chart]] == style]
         # 枠が埋まったら、直近のプレイは得意な譜面の枠の一番古いクリアから始まる。それまではどのプレイも直近
-        clears, strong, since = [pl for pl in mine if pl.result == "clear"], [], ""
+        clears, strong, since = [pl for pl in mine if pl.result == "clear"], [], utc("")
         for pl in reversed(clears):  # 新しい順、譜面ごとに 1 つ
             r = db.chart_pos[pl.chart]
             if r not in strong and np.isfinite(raw[r]).all():
                 strong.append(r)
             if len(strong) >= p["strongRecentClears"]:
-                since = pl.at
+                since = utc(pl.at)
                 break
         for r in imported:  # 残りは PlayerData のクリアで埋める
             if len(strong) >= p["strongRecentClears"]:
@@ -238,10 +240,10 @@ def estimate(db, hist, p):
         st = Style(style, rows, X, w, strong, p)
         fails = [pl for pl in mine if pl.result == "fail"]
         if len(fails) >= p["minFailsForCurve"]:
-            pts = [(db.chart_pos[pl.chart], pl.result == "clear", pl.at >= since) for pl in mine]
+            pts = [(db.chart_pos[pl.chart], pl.result == "clear", utc(pl.at) >= since) for pl in mine]
             pts = [(r, c, new) for r, c, new in pts if st.distance(r) is not None]
             if pts:
-                if sum(pl.at >= since for pl in fails) >= p["minFailsForCurve"]:  # 十分に新しい失敗
+                if sum(utc(pl.at) >= since for pl in fails) >= p["minFailsForCurve"]:  # 十分に新しい失敗
                     st.learn([r for r, _, new in pts if new], [c for _, c, new in pts if new])
                 charts, cleared, _ = zip(*pts)
                 st.curve = _logistic(np.array([st.distance(r) for r in charts]), np.array(cleared, float))
@@ -250,7 +252,7 @@ def estimate(db, hist, p):
 
 
 def ceilings(db, hist, p):
-    """-> {プレイスタイル: {指標: (下限, 上限)}}: 狙いとは別に、プレイヤーが入れた制限（`ceiling`）。各プレイスタイルで、
+    """-> {プレイスタイル: {指標: (下限, 上限)}}: 狙いとは別の、実力の範囲（絞り込み player.outOfRange）。各プレイスタイルで、
     プレイヤーの直近の素のクリア（譜面ごとに 1 つ、多くても `strongRecentClears`）から決めるので、一番よかったときでは
     なく今の実力に沿う。足りなければ PlayerData のクリア（プレイの多い順）でその数まで埋める。上限は `ceilingFeatures`
     のそれぞれの `ceilingPercentile`（下限は -inf）、下限は `floorFeatures` のそれぞれの中央値から `floorBelowMedian` を

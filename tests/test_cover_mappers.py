@@ -105,6 +105,10 @@ def test_the_mapper_relation_is_built_from_the_catalogue_when_views_name_it(harv
     rel = db.relations[mappers.KEY]
     assert sorted(rel.member_pos) == ["beatsaver:100", "beatsaver:101", "beatsaver:102", "beatsaver:103", "beatsaver:7"]
     assert rel.members_of(db.pos[H(23)]) == ()  # no uploader: no members
+    # maps.parquet mapper_ids holds the same accounts, for the db.mapper filter (no choices: the people are many)
+    accounts = db.filter_values["db.mapper"]
+    assert accounts[db.pos[H(24)]] == ["beatsaver:101", "beatsaver:7"] and accounts[db.pos[H(23)]] == []
+    assert db.manifest["filters"]["db.mapper"] == {}
     close = dict(zip(rel.rows.tolist(), rel.closeness(db.pos[H(1)]).tolist()))
     assert close[db.pos[H(5)]] == 1 and close[db.pos[H(2)]] == 0 and close[db.pos[H(24)]] == 1  # 24: a collaborator
     seed = {"hash": H(1), "characteristic": "Standard", "difficulty": "Expert"}
@@ -113,7 +117,9 @@ def test_the_mapper_relation_is_built_from_the_catalogue_when_views_name_it(harv
 
     second = gen.release(crawl, store, VIEWS, None, first["full"], tmp_path / "releases", PARAMS,
                          built_at=AT.replace(day=3))
-    assert mappers.KEY not in open_db(second["full"]).manifest["views"]  # not named: not kept either
+    db = open_db(second["full"])
+    assert mappers.KEY not in db.manifest["views"]  # not named: not kept either
+    assert db.filter_values["db.mapper"][db.pos[H(24)]] == ["beatsaver:101", "beatsaver:7"]  # the column is kept
     with pytest.raises(GenerationError, match="builds beatsaver_mappers@1"):
         gen.release(crawl, store, VIEWS + ["beatsaver_mappers@2"], None, second["full"], tmp_path / "releases", PARAMS)
 

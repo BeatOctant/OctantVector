@@ -6,7 +6,8 @@ import pytest
 
 from octantvector.common import dbformat
 from octantvector.common.params import resolve
-from octantvector.runtime import RequestError, SeedNotEmbeddedError, SeedNotInDBError, describe, open_db, recommend
+from octantvector.runtime import (RequestError, SeedNotEmbeddedError, SeedNotInDBError, describe, open_db, presets,
+                                  recommend)
 from octantvector.runtime.history import parse
 from octantvector.runtime.skill import estimate
 
@@ -50,11 +51,11 @@ def db(tmp_path):
     music, chart, genre = {}, {}, {}
     for i in range(N):
         h = H(i)
-        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01")
-        rows = [("Standard", "Hard", 3 + 0.05 * i, 12 + 0.1 * i, None, None, "Standard", *NO_MEASURED),
-                ("Standard", "Expert", 6 + 0.05 * i, 16 + 0.1 * i, None, None, "Standard", *NO_MEASURED)]
+        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01", [])
+        rows = [("Standard", "Hard", 3 + 0.05 * i, 12 + 0.1 * i, None, None, "Standard", *NO_MEASURED, []),
+                ("Standard", "Expert", 6 + 0.05 * i, 16 + 0.1 * i, None, None, "Standard", *NO_MEASURED, [])]
         if i % 5 == 0:
-            rows.append(("OneSaber", "Expert", 5 + 0.05 * i, 15, None, None, "OneSaber", *NO_MEASURED))
+            rows.append(("OneSaber", "Expert", 5 + 0.05 * i, 15, None, None, "OneSaber", *NO_MEASURED, []))
         c["charts"][h] = rows
         side = 0 if i < N // 2 else 1  # two clusters of songs
         if i != 7:  # map 7 has no music vector
@@ -63,8 +64,8 @@ def db(tmp_path):
         for ch, d, *_ in rows:
             chart[f"{h}:{ch}:{d}"] = unit(np.eye(3)[side] + 0.2 * rng.normal(size=3))
     # A map in the catalogue with no vector in any view (the encoders have not reached it yet)
-    c["maps"][BARE] = ("artist", "mapper", 120.0, "2025-01-01")
-    c["charts"][BARE] = [("Standard", "Expert", 6.0, 16.0, None, None, "Standard", *NO_MEASURED)]
+    c["maps"][BARE] = ("artist", "mapper", 120.0, "2025-01-01", [])
+    c["charts"][BARE] = [("Standard", "Expert", 6.0, 16.0, None, None, "Standard", *NO_MEASURED, [])]
     c["views"] = {
         MUSIC: {"meta": {"role": "music", "rows": "maps", "dim": 4}, "vecs": music},
         CHART: {"meta": {"role": "chart", "rows": "charts", "dim": 3}, "vecs": chart},
@@ -76,6 +77,8 @@ def db(tmp_path):
 # The fixture's maps in one cluster have music vectors close enough to count as one song; the tests that are not about
 # songs treat every map as its own song.
 ONE_SONG_EACH = {"mapsPerSong": 0}
+# OctantPath's product default leaves the played maps out (contract 1, Filters); OctantVector itself filters nothing
+KNOWN_OUT = {"filters": {"player.known": "exclude"}}
 
 
 def like(i, at="2026-10-01T00:00:00Z"):
@@ -98,15 +101,18 @@ def maps_of(out):
 
 def test_taste_recommends_near_the_liked_maps_without_a_score(db):
     hist = liked(1) + liked(2) + liked(3)
-    out = recommend(db, hist, {"count": 8}, ONE_SONG_EACH)
+    out = recommend(db, hist, {"count": 8}, {**ONE_SONG_EACH, **KNOWN_OUT})
     assert len(out["items"]) == 8 and [it["rank"] for it in out["items"]] == list(range(1, 9))
     assert all(m < N // 2 for m in maps_of(out))  # the liked maps' cluster
-    assert not {1, 2, 3} & set(maps_of(out))  # already known
+    assert not {1, 2, 3} & set(maps_of(out))  # already known, and the filter leaves them out
+    assert out["ignoredFilters"] == [] and out["overriddenFilters"] == []
+    # with no filter the population is the whole DB: the liked maps themselves are candidates too
+    assert {1, 2, 3} & set(maps_of(recommend(db, hist, {"count": 8}, ONE_SONG_EACH)))
     assert len(set(maps_of(out))) == 8  # one chart per map by default
     assert all("score" not in it for it in out["items"])
     assert set(out["items"][0]["reason"]["views"]) <= {MUSIC, CHART}  # the genre view is not a taste view
     assert out["dbVersion"] == "2026.10.04" and out["aims"] == {}  # too few clears: no difficulty filter
-    assert recommend(db, list(reversed(hist)), {"count": 8}, ONE_SONG_EACH) == out  # same input, same list
+    assert recommend(db, list(reversed(hist)), {"count": 8}, {**ONE_SONG_EACH, **KNOWN_OUT}) == out  # same input
 
 
 def test_no_history_gives_an_empty_list(db):
@@ -325,26 +331,90 @@ def test_liked_maps_goals_and_challenges(db):
     assert n(goal + [play(1, at="2026-10-02T00:00:00Z")]) == 1  # cleared later: liked
 
 
-def test_goals_come_back_in_the_challenge_aim_only(db):
-    """OctantSpecs law 4.1: a goal (a mark on a map not cleared yet) is used for challenges. Map 32's Hard chart is within
-    the challenge tolerance of strong_history; map 35 has a OneSaber chart, a play style with no skill."""
+def test_goals_are_their_own_filter_apart_from_the_played_maps(db):
+    """OctantSpecs law 4.1 and contract 1 (Filters): a goal (a mark on a map not cleared yet) is not in player.known, so
+    "leave the played maps out" keeps the goals; player.goal decides them, in every aim."""
     params = {"minClears": 10, **ONE_SONG_EACH}
 
-    def maps(ev, aim, more=None):
+    def maps(ev, aim, filters):
         out = recommend(db, strong_history() + ev, {"count": N, "chartsPerMap": 3, "difficulty": aim},
-                        {**params, **(more or {})})
+                        {**params, "filters": filters})
         return {(int(it["hash"], 16), it["characteristic"]) for it in out["items"]}
     fail = play(32, "Expert", "fail")
-    assert (32, "Standard") in maps([], "challenge")
-    assert (32, "Standard") not in maps([fail], "challenge")  # known, not a goal
-    assert (32, "Standard") in maps([like(32), fail], "challenge")
-    assert (32, "Standard") in maps([{"type": "upvote", "hash": H(32), "at": "2026-10-01T00:00:00Z"}], "challenge")
-    assert (32, "Standard") not in maps([like(32), fail], "normal")  # other aims still leave it out
+    out = {"player.known": "exclude"}
+    assert (32, "Standard") in maps([], "challenge", out)
+    assert (32, "Standard") not in maps([fail], "challenge", out)  # played, not a goal
+    assert (32, "Standard") in maps([like(32), fail], "challenge", out)  # a goal stays
+    up = {"type": "upvote", "hash": H(32), "at": "2026-10-01T00:00:00Z"}
+    assert (32, "Standard") in maps([up], "challenge", out)  # an upvote without a play is a goal
+    assert (32, "Standard") not in maps([like(32), fail], "challenge", {**out, "player.goal": "exclude"})
+    only = maps([like(32), fail], "challenge", {"player.goal": "only"})
+    assert only and {m for m, _ in only} == {32}
     deleted = {"type": "user_delete", "hash": H(32), "at": "2026-10-02T00:00:00Z"}
-    assert (32, "Standard") not in maps([like(32), fail, deleted], "challenge")
-    assert (35, "OneSaber") in maps([], "challenge")
-    assert 35 not in {m for m, _ in maps([like(35), play(35, "Expert", "fail")], "challenge")}  # no skill there
-    assert (35, "OneSaber") in maps([like(35), play(35, "Expert", "fail")], "challenge", {"includeKnown": True})
+    assert (32, "Standard") in maps([like(32), fail, deleted], "challenge", out)  # deleted is a filter of its own
+    assert (32, "Standard") not in maps([like(32), fail, deleted], "challenge", {**out, "player.deleted": "exclude"})
+    assert (35, "OneSaber") in maps([like(35), play(35, "Expert", "fail")], "challenge", out)  # a play style with no skill
+
+
+def test_events_are_ordered_by_time_not_by_how_at_is_written(db):
+    """`at` may carry fractions and any of Z, z, +00:00 (contract 3): the later vote wins by its time."""
+    ev = [{"type": "upvote", "hash": H(9), "at": "2026-01-01T00:00:00Z"},
+          {"type": "downvote", "hash": H(9), "at": "2026-01-01T00:00:00.100Z"},
+          {"type": "downvote", "hash": H(11), "at": "2026-01-01T00:00:00+00:00"},
+          {"type": "upvote", "hash": H(11), "at": "2026-01-01T00:00:01z"}]
+    assert parse(db, ev).downvoted() == {H(9)}
+
+
+def test_the_player_sets_downvotes_and_the_days_since_played(db, monkeypatch):
+    """player.known holds a map with a vote and no play (voted before OctantPath, or its plays were lost);
+    player.downvoted is the last vote; such a map was played at an unknown time, so it counts as played long ago."""
+    import datetime
+    import importlib
+    rec = importlib.import_module("octantvector.runtime.recommend")
+    monkeypatch.setattr(rec, "_today", lambda: datetime.date(2026, 11, 3))
+    down = {"type": "downvote", "hash": H(9), "at": "2026-10-01T00:00:00Z"}
+    up = {"type": "upvote", "hash": H(11), "at": "2026-10-01T00:00:00Z"}
+    ev = liked(1) + [down, play(11), up, {"type": "downvote", "hash": H(11), "at": "2026-10-02T00:00:00Z"},
+                     {"type": "upvote", "hash": H(11), "at": "2026-10-03T00:00:00Z"}]
+    hist = parse(db, ev)
+    assert H(9) in hist.known() and hist.downvoted() == {H(9)}  # map 11's last vote is an upvote
+    days = hist.days_since_played(datetime.date(2026, 11, 3))
+    assert days[H(9)] == float("inf") and days[H(11)] == 33.0 and H(20) not in days
+
+    def maps(filters):
+        return set(maps_of(recommend(db, ev, {"count": N + 1}, {**ONE_SONG_EACH, "filters": filters})))
+    assert 9 not in maps({"player.downvoted": "exclude"}) and maps({"player.downvoted": "only"}) == {9}
+    assert maps({"player.daysSincePlayed": {"min": 30}}) == {1, 9, 11}
+    assert maps({"player.daysSincePlayed": {"max": 40}}) == {1, 11}  # the unknown time is not within 40 days
+    assert maps({"player.known": "only", "player.goal": "only"}) == set()  # disjoint: empty, not an error
+
+
+def test_unknown_or_bad_user_filters_are_ignored_and_bad_hand_filters_refused(db):
+    hist = liked(1)
+    out = recommend(db, hist, {"count": 5}, {"filters": {"player.known": "never", "db.rank": "only",
+                                                          "player.daysSincePlayed": {"min": 5, "max": 1},
+                                                          "player.liked": "exclude"}})
+    assert out["ignoredFilters"] == ["db.rank", "player.daysSincePlayed", "player.known"]
+    assert 1 not in maps_of(out)  # the valid one is used
+    with pytest.raises(RequestError, match="handFilters"):
+        recommend(db, hist, {"count": 5, "handFilters": {"player.known": "never"}})
+    with pytest.raises(RequestError, match="handFilters"):
+        recommend(db, hist, {"count": 5, "handFilters": {"db.rank": "only"}})
+    with pytest.raises(RequestError, match="params"):
+        recommend(db, hist, {"count": 5}, {"filters": ["player.known"]})
+
+
+def test_a_hand_filter_wins_over_the_user_and_says_so(db):
+    """Contract 1 (Hands and means): hand > user > none, per id. overriddenFilters holds a valid user value the hand
+    replaced with a different one; a neutral hand value still replaces."""
+    hist = liked(1) + liked(2)
+    user = {"filters": {"player.known": "exclude", "player.deleted": "exclude"}, **ONE_SONG_EACH}
+    out = recommend(db, hist, {"count": N, "handFilters": {"player.known": "only", "player.liked": "only"}}, user)
+    assert set(maps_of(out)) == {1, 2} and out["overriddenFilters"] == ["player.known"]
+    out = recommend(db, hist, {"count": N, "handFilters": {"player.known": "include"}}, user)
+    assert {1, 2} <= set(maps_of(out)) and out["overriddenFilters"] == ["player.known"]
+    out = recommend(db, hist, {"count": N, "handFilters": {"player.deleted": "exclude"}}, user)
+    assert out["overriddenFilters"] == [] and not {1, 2} & set(maps_of(out))  # the same value replaces nothing
 
 
 def test_weights_for_views_the_db_lacks_are_ignored_and_returned(db):
@@ -388,8 +458,8 @@ def test_other_mappers_maps_of_one_song_take_one_place(tmp_path):
     for i in range(30):
         h = H(i)
         song = i < 8  # maps 0..7: one song, eight mappers
-        c["maps"][h] = ("artist", f"mapper{i}", 120.0, "2025-01-01")
-        c["charts"][h] = [("Standard", "Expert", 6, 16, None, None, "Standard", *NO_MEASURED)]
+        c["maps"][h] = ("artist", f"mapper{i}", 120.0, "2025-01-01", [])
+        c["charts"][h] = [("Standard", "Expert", 6, 16, None, None, "Standard", *NO_MEASURED, [])]
         base = np.eye(6)[0] if song else np.eye(6)[0] * 0.6 + np.eye(6)[1] * 0.8
         music[h] = unit(base + (0.02 if song else 0.4) * rng.normal(size=6))
         chart[f"{h}:Standard:Expert"] = unit(rng.normal(size=3))
@@ -397,11 +467,11 @@ def test_other_mappers_maps_of_one_song_take_one_place(tmp_path):
                   CHART: {"meta": {"role": "chart", "rows": "charts", "dim": 3}, "vecs": chart}}
     db = open_db(dbformat.write_full(tmp_path / "db", c, "2026.10.08", "2026-10-08T00:00:00Z"))
     hist = liked(0)
-    out = recommend(db, hist, {"count": 10})
+    out = recommend(db, hist, {"count": 10}, KNOWN_OUT)
     assert len(out["items"]) == 10 and len([m for m in maps_of(out) if m < 8]) == 1
-    out = recommend(db, hist, {"count": 10}, {"mapsPerSong": 3})
+    out = recommend(db, hist, {"count": 10}, {"mapsPerSong": 3, **KNOWN_OUT})
     assert len([m for m in maps_of(out) if m < 8]) == 3
-    out = recommend(db, hist, {"count": 10}, {"mapsPerSong": 0})  # no limit: the song fills the top
+    out = recommend(db, hist, {"count": 10}, {"mapsPerSong": 0, **KNOWN_OUT})  # no limit: the song fills the top
     assert maps_of(out)[:7] and len([m for m in maps_of(out) if m < 8]) == 7
 
 
@@ -477,8 +547,8 @@ def weak_player(path, logit, seed=2):
     c["calibration"] = {"id": "cal1"}
     nps, njs, music = rng.uniform(3, 9, 300), rng.uniform(10, 22, 300), {}
     for i, a, b in [(i, nps[i], njs[i]) for i in range(300)] + [(300, 5.5, 6.0), (301, 5.5, 26.0)]:
-        c["maps"][H(i)] = ("artist", "mapper", 120.0, "2025-01-01")
-        c["charts"][H(i)] = [("Standard", "Expert", float(a), float(b), None, None, "Standard", *NO_MEASURED)]
+        c["maps"][H(i)] = ("artist", "mapper", 120.0, "2025-01-01", [])
+        c["charts"][H(i)] = [("Standard", "Expert", float(a), float(b), None, None, "Standard", *NO_MEASURED, [])]
         music[H(i)] = unit(rng.normal(size=4))
     c["views"] = {MUSIC: {"meta": {"role": "music", "rows": "maps", "dim": 4}, "vecs": music}}
     db = open_db(dbformat.write_full(path / "db", c, "2026.10.15", "2026-10-15T00:00:00Z"))
@@ -551,6 +621,16 @@ def test_weak_directions_are_learned_from_the_recent_plays(weak):
     assert st["clearCurve"] is True and st["weakDirections"] == []
 
 
+def test_recent_plays_are_told_by_their_time_not_by_how_at_is_written(weak):
+    """Fails half a second after the strong set's oldest clear (written with a fraction, 00:00:00Z against
+    00:00:00.5Z) are recent: as text they would come before it."""
+    db, ev, params, _, above = weak
+    assert ev[0]["at"] == "2026-09-01T00:00:00Z" and ev[0]["result"] == "clear"
+    recent = describe(db, ev, params)["playStyles"]["Standard"]["weakDirections"]
+    fails = [play(above, "Expert", "fail", at="2026-09-01T00:00:00.5Z") for _ in range(30)]
+    assert describe(db, ev + fails, params)["playStyles"]["Standard"]["weakDirections"] != recent
+
+
 def test_learning_measures_the_played_charts_only(weak, monkeypatch):
     """Learning looks up the nearest strong chart of the played charts one by one: describe never measures every chart
     of the play style (Style.distances), and a recommendation does it once, with the learned weights."""
@@ -614,7 +694,7 @@ def test_params_values_outside_the_bounds_are_refused(db):
     """A value that could run the host away (the tolerance widening steps 0.5 up to toleranceMaxSd) or break numpy is
     refused as a RequestError before anything runs (notes/security-audit-2026-10-21.md, 8)."""
     for bad in ({"toleranceMaxSd": 1e308}, {"toleranceMaxSd": float("inf")}, {"normalPercentile": 200},
-                {"includeKnown": "yes"}, {"k": 0}, {"narrowTopMaps": 2.5}, {"features": {"nps": float("nan")}},
+                {"filters": "yes"}, {"k": 0}, {"narrowTopMaps": 2.5}, {"features": {"nps": float("nan")}},
                 {"challengeClearChance": 1.0}):
         with pytest.raises(RequestError, match="params"):
             recommend(db, [], {"count": 5}, bad)
@@ -631,8 +711,8 @@ def ceiling_db(tmp_path, with_metric=True, njs=lambda i: 16.0):
     music = {}
     for i in range(N):
         h = H(i)
-        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01")
-        row = ("Standard", "Expert", 5.0, njs(i), float(i), None, "Standard", *NO_MEASURED)
+        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01", [])
+        row = ("Standard", "Expert", 5.0, njs(i), float(i), None, "Standard", *NO_MEASURED, [])
         c["charts"][h] = [row + ((float(N - i),) if with_metric else ())]
         music[h] = unit([1.0, 0.01 * i, 0, 0])
     if with_metric:
@@ -645,7 +725,7 @@ def ceiling_db(tmp_path, with_metric=True, njs=lambda i: 16.0):
 def test_each_item_carries_the_measured_nps_of_its_chart(tmp_path):
     db = ceiling_db(tmp_path)
     hist = [like(0)] + [play(i, "Expert", at=f"2026-10-{i + 1:02d}T00:00:00Z") for i in range(20)]
-    items = recommend(db, hist, {"count": 3}, {"mapsPerSong": 0, "includeKnown": True})["items"]
+    items = recommend(db, hist, {"count": 3}, {"mapsPerSong": 0})["items"]
     assert items and all(i["nps"] == 5.0 for i in items)
 
 
@@ -658,19 +738,19 @@ def test_a_metric_column_added_to_the_db_is_read(tmp_path):
 def test_the_ceiling_drops_charts_above_the_recent_clears_in_every_hand(tmp_path):
     db = ceiling_db(tmp_path)
     hist = [like(0)] + [play(i, "Expert", at=f"2026-10-{i + 1:02d}T00:00:00Z") for i in range(20)]  # pass 0..19
-    p = {"ceilingFeatures": ["pass"], "ceilingPercentile": 100, "ceilingMinClears": 20, "mapsPerSong": 0,
-         "includeKnown": True}
+    p = {"ceilingFeatures": ["pass"], "ceilingPercentile": 100, "ceilingMinClears": 20, "mapsPerSong": 0}
+    cap = {"filters": {"player.outOfRange": "exclude"}}
     off = recommend(db, hist, {"count": N}, p)
     assert max(maps_of(off)) > 19  # off: the aims only (too few clears for a skill here)
-    on = recommend(db, hist, {"count": N}, {**p, "ceiling": True})
+    on = recommend(db, hist, {"count": N}, {**p, **cap})
     assert on["items"] and max(maps_of(on)) <= 19 and on["aims"] == {}  # pass above 19 dropped, without a skill
-    ch = recommend(db, hist, {"count": N, "difficulty": "challenge"}, {**p, "ceiling": True})
+    ch = recommend(db, hist, {"count": N, "difficulty": "challenge"}, {**p, **cap})
     assert max(maps_of(ch)) <= 19
     # the movement column limits too: movement N - i is above the clears' (21..40) for none, below for i > 19
-    both = recommend(db, hist, {"count": N}, {**p, "ceiling": True, "ceilingFeatures": ["pass", "movement"]})
+    both = recommend(db, hist, {"count": N}, {**p, **cap, "ceilingFeatures": ["pass", "movement"]})
     assert maps_of(both) == maps_of(on)
     # fewer clears than ceilingMinClears: no ceiling
-    assert max(maps_of(recommend(db, hist[:10], {"count": N}, {**p, "ceiling": True}))) > 19
+    assert max(maps_of(recommend(db, hist[:10], {"count": N}, {**p, **cap}))) > 19
 
 
 def test_the_ceiling_follows_the_recent_clears_and_takes_playerdata_only_when_too_few(tmp_path):
@@ -691,11 +771,12 @@ def test_the_ceiling_follows_the_recent_clears_and_takes_playerdata_only_when_to
 def test_the_floor_drops_charts_slower_than_the_recent_clears_by_more_than_the_margin(tmp_path):
     db = ceiling_db(tmp_path, njs=lambda i: 10.0 if i % 2 else 16.0)  # odd maps slow
     hist = [like(0)] + [play(i, "Expert", at=f"2026-10-{i // 2 + 1:02d}T00:00:00Z") for i in range(0, 40, 2)]
-    p = {"ceilingFeatures": [], "floorFeatures": ["njs"], "mapsPerSong": 0, "includeKnown": True}
+    p = {"ceilingFeatures": [], "floorFeatures": ["njs"], "mapsPerSong": 0}
+    cap = {"filters": {"player.outOfRange": "exclude"}}
     assert any(m % 2 for m in maps_of(recommend(db, hist, {"count": N}, p)))
-    on = recommend(db, hist, {"count": N}, {**p, "ceiling": True})
+    on = recommend(db, hist, {"count": N}, {**p, **cap})
     assert on["items"] and not any(m % 2 for m in maps_of(on))  # NJS 10 is below 16 - 3
-    wide = recommend(db, hist, {"count": N}, {**p, "ceiling": True, "floorBelowMedian": 6.0})
+    wide = recommend(db, hist, {"count": N}, {**p, **cap, "floorBelowMedian": 6.0})
     assert any(m % 2 for m in maps_of(wide))
 
 
@@ -823,8 +904,8 @@ def test_all_ranks_by_the_lowest_percentile_and_drops_maps_missing_an_entry(tmp_
               + [(1.4 + 0.01 * i, 1.4 + 0.01 * i) for i in range(12)])
     for i, (a, b) in enumerate(angles):
         h = H(i)
-        c["maps"][h] = (f"artist{i}", "mapper", 120.0, "2025-01-01")
-        c["charts"][h] = [("Standard", "Expert", 6, 16, None, None, "Standard", *NO_MEASURED)]
+        c["maps"][h] = (f"artist{i}", "mapper", 120.0, "2025-01-01", [])
+        c["charts"][h] = [("Standard", "Expert", 6, 16, None, None, "Standard", *NO_MEASURED, [])]
         music[h] = unit([np.cos(a), np.sin(a), 0.01 * rng.normal()])
         if b is not None:
             vocal[h] = unit([np.cos(b), np.sin(b), 0.01 * rng.normal()])
@@ -850,9 +931,10 @@ def test_all_ranks_by_the_lowest_percentile_and_drops_maps_missing_an_entry(tmp_
         recommend(db, [], {"seed": s, "weights": {"music_x": 1}, "all": [{"music_x": 1}, {"vocal_x": 1}]})
 
 
-def test_revisit_days_returns_only_liked_maps_not_played_lately(db, monkeypatch):
-    """`revisitDays` (Revisit, 2026-11-03): only liked maps whose last play is at least that many days old. Maps never
-    played, liked maps played lately and deleted maps stay out; the known-map exclusion does not apply."""
+def test_revisit_is_a_hand_of_filters_over_the_users_played_maps_out(db, monkeypatch):
+    """The Revisit hand (OctantHarvest `again`, 2026-11-14): filters {known: only, liked: only, daysSincePlayed >= 30}
+    win over the user's "leave the played maps out". Maps never played, liked maps played lately and maps the user's
+    own deleted filter leaves out stay out; a liked map from before OctantPath counts as played long ago."""
     import datetime
 
     import importlib
@@ -874,17 +956,157 @@ def test_revisit_days_returns_only_liked_maps_not_played_lately(db, monkeypatch)
         {"type": "imported_play", "hash": H(6), "characteristic": "Standard", "difficulty": "Hard", "count": 3,
          "at": "2026-09-01T00:00:00Z"}, like(6, at="2026-09-01T00:00:00Z"),
     ]
-    out = recommend(db, ev, {"count": N}, {**ONE_SONG_EACH, "revisitDays": 30})
-    assert {it["hash"] for it in out["items"]} == {H(1), H(2), H(6)}
+    again = {"player.known": "only", "player.liked": "only", "player.daysSincePlayed": {"min": 30}}
+    user = {**ONE_SONG_EACH, "filters": {"player.known": "exclude", "player.deleted": "exclude"}}
+    out = recommend(db, ev, {"count": N, "handFilters": again}, user)
+    assert {it["hash"] for it in out["items"]} == {H(1), H(2), H(6)} and out["overriddenFilters"] == ["player.known"]
     # A shorter window lets in the map played four days ago
-    out = recommend(db, ev, {"count": N}, {**ONE_SONG_EACH, "revisitDays": 3})
+    out = recommend(db, ev, {"count": N, "handFilters": {**again, "player.daysSincePlayed": {"min": 3}}}, user)
     assert H(3) in {it["hash"] for it in out["items"]}
     # The request's exclusions still apply
-    out = recommend(db, ev, {"count": N, "exclude": [{"hash": H(1), "reason": "x"}]}, {**ONE_SONG_EACH, "revisitDays": 30})
+    out = recommend(db, ev, {"count": N, "handFilters": again, "exclude": [{"hash": H(1), "reason": "x"}]}, user)
     assert {it["hash"] for it in out["items"]} == {H(2), H(6)}
+    # without the user's deleted filter, the deleted liked map comes back too
+    out = recommend(db, ev, {"count": N, "handFilters": again}, ONE_SONG_EACH)
+    assert H(4) in {it["hash"] for it in out["items"]}
 
 
-def test_revisit_days_bounds():
-    from octantvector.common.params import why_invalid
-    assert why_invalid({"revisitDays": 30}) is None
-    assert why_invalid({"revisitDays": -1}) and why_invalid({"revisitDays": 1.5}) and why_invalid({"revisitDays": 4000})
+def length_db(tmp_path, filters, name="db"):
+    """Maps 0..9 of length 30 * (i + 1) seconds, with the manifest's `filters` (contract 2, the filter table)."""
+    c = dbformat.empty()
+    c["calibration"] = {"id": "cal1"}
+    music = {}
+    for i in range(10):
+        h = H(i)
+        c["maps"][h] = ("artist", "mapper", 30.0 * (i + 1), "2025-01-01", [])
+        c["charts"][h] = [("Standard", "Expert", 5.0, 16.0, None, None, "Standard", *NO_MEASURED, [])]
+        music[h] = unit([1.0, 0.01 * i, 0, 0])
+    c["views"] = {MUSIC: {"meta": {"role": "music", "rows": "maps", "dim": 4}, "vecs": music}}
+    if filters is not None:
+        c["extra"] = {"filters": filters}
+    return dbformat.write_full(tmp_path / name, c, "2026.11.15", "2026-11-15T00:00:00Z")
+
+
+def test_a_db_filter_narrows_by_its_column_and_an_unknown_one_is_skipped(tmp_path):
+    from octantvector.runtime import read_presets
+    path = length_db(tmp_path, {"db.length": {"min": 30.0, "max": 300.0}, "db.future": {}})
+    db = open_db(path)
+    assert [f["id"] for f in presets(db)["filters"]][-1] == "db.length"
+    assert read_presets(path) == presets(db)  # the manifest alone gives the same list
+    out = recommend(db, [like(0), play(0, "Expert")], {"count": 10},
+                    {**ONE_SONG_EACH, "filters": {"db.length": {"max": 120}}})
+    assert set(maps_of(out)) == {0, 1, 2, 3}
+    out = recommend(db, [like(0), play(0, "Expert")], {"count": 10}, {**ONE_SONG_EACH, "filters": {"db.future": "only"}})
+    assert out["ignoredFilters"] == ["db.future"] and len(out["items"]) == 10  # this OctantVector does not know it
+
+
+def test_open_db_refuses_a_filter_whose_column_is_missing_or_of_another_type(tmp_path, monkeypatch):
+    """Contract 2 (compatibility): open_db checks the column of each filter it knows from the table's schema only."""
+    from octantvector.common import filters
+    from octantvector.runtime import DBError
+
+    class Column(filters.DbColumn):
+        type, unit, arrow, label = "range", "seconds", ("double",), "x"
+
+    monkeypatch.setitem(filters.REGISTRY, "db.artist", type("Artist", (Column,), {"id": "db.artist", "rows": "maps",
+                                                                                   "column": "artist"})())
+    with pytest.raises(DBError, match="db.artist"):
+        open_db(length_db(tmp_path, {"db.artist": {}}, "typed"))
+    monkeypatch.setitem(filters.REGISTRY, "db.gone", type("Gone", (Column,), {"id": "db.gone", "rows": "charts",
+                                                                               "column": "gone"})())
+    with pytest.raises(DBError, match="no column gone"):
+        open_db(length_db(tmp_path, {"db.gone": {}}, "missing"))
+    with pytest.raises(DBError, match="not an object"):
+        open_db(length_db(tmp_path, ["db.length"], "list"))
+
+
+def test_narrow_and_the_genre_share_count_the_population_only(db):
+    """narrow keeps the closest maps among the population's; the genre share is a share of the population's maps."""
+    hist = liked(1)
+    pop = {"filters": {"player.daysSincePlayed": {"max": 0}}}  # nothing was played today: an empty population
+    req = {"seed": seed(H(2), "Standard", "Hard"), "count": 5, "narrow": {"music_x": 1}, "weights": {"chart_x": 1}}
+    assert recommend(db, hist, req, {**pop, "narrowTopMaps": 3})["items"] == []
+    only_odd = {"filters": {"player.goal": "only"}}
+    ev = [like(i) for i in range(1, N, 2)]  # marks without a clear: goals on the odd maps
+    out = recommend(db, ev, {"seed": seed(H(2), "Standard", "Hard"), "count": N, "genre": "rock"},
+                    {**ONE_SONG_EACH, **only_odd, "genreTopShare": 0.5})
+    # rock is the odd maps' word; half of the population (the 20 odd maps) is 10 maps, all of them in the population
+    assert len(maps_of(out)) == 10 and all(m % 2 for m in maps_of(out))
+
+
+def test_a_mix_returns_the_filters_of_its_hands_together(db):
+    s = seed(H(2), "Standard", "Hard")
+    req = {"seed": s, "count": 6, "difficulty": "auto",
+           "mix": [{"hand": "song", "request": {"seed": s, "weights": {MUSIC: 1}, "handFilters": {"player.liked": "only"}}},
+                   {"hand": "chart", "request": {"seed": s, "weights": {CHART: 1}}}]}
+    out = recommend(db, liked(1), req, {**ONE_SONG_EACH, "filters": {"player.liked": "exclude", "db.x": "only"}})
+    assert out["overriddenFilters"] == ["player.liked"] and out["ignoredFilters"] == ["db.x"]
+
+
+def test_filters_are_registered_one_class_each_and_listed_in_that_order(monkeypatch):
+    """Every filter is a registered class (common/filters.py); the list, the checks and the population read the register."""
+    from octantvector.common import filters
+    assert [f["id"] for f in filters.catalog({})] == [f.id for f in filters.player_items()]
+    assert list(filters.db_items()) == ["db.length", "db.mods", "db.mapper"]
+    monkeypatch.setattr(filters, "REGISTRY", dict(filters.REGISTRY))
+    with pytest.raises(ValueError, match="twice"):
+        filters.register(type("Again", (filters.PlayerSet,), {"id": "player.known", "label": "x"}))
+    with pytest.raises(ValueError, match="source"):
+        filters.register(type("Wrong", (filters.DbColumn,), {"id": "player.length", "type": "range", "label": "x"}))
+    with pytest.raises(ValueError, match="unit"):
+        filters.register(type("Hours", (filters.DbColumn,), {"id": "db.hours", "type": "range", "unit": "hours", "label": "x"}))
+
+
+VIVIFY = ["Chroma", "Noodle Extensions", "Vivify"]
+
+
+def mods_db(tmp_path):
+    """Maps 0..11 with one Expert chart each: maps 0..3 use Vivify (with Chroma and Noodle), 4..7 Chroma only, 8..11 no
+    mod. The manifest offers db.mods (contract 2, the filter table)."""
+    c = dbformat.empty()
+    c["calibration"] = {"id": "cal1"}
+    chart = {}
+    for i in range(12):
+        h = H(i)
+        mods = VIVIFY if i < 4 else ["Chroma"] if i < 8 else []
+        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01", [])
+        c["charts"][h] = [("Standard", "Expert", 5.0, 16.0, None, None, "Standard", *NO_MEASURED, mods)]
+        chart[f"{h}:Standard:Expert"] = unit([1.0, 0.01 * i, 0])
+    c["views"] = {CHART: {"meta": {"role": "chart", "rows": "charts", "dim": 3}, "vecs": chart}}
+    c["extra"] = {"filters": {"db.mods": {"choices": VIVIFY}}}
+    return open_db(dbformat.write_full(tmp_path / "mods", c, "2026.11.17", "2026-11-17T00:00:00Z"))
+
+
+def test_the_mods_filter_keeps_the_charts_that_use_any_or_none_of_the_mods(tmp_path):
+    from octantvector.common.filters import catalog
+    db = mods_db(tmp_path)
+    item = next(f for f in catalog(db.manifest) if f["id"] == "db.mods")
+    assert item == {"id": "db.mods", "source": "db", "type": "values", "label": {"en": "Mods", "ja": "mod"},
+                    "rows": "charts", "choices": VIVIFY}
+
+    def kept(value):
+        req = {"seed": seed(H(11), "Standard", "Expert"), "count": 12, "weights": {CHART: 1}}
+        return set(maps_of(recommend(db, [], req, {**ONE_SONG_EACH, "filters": {"db.mods": value}})))
+    assert kept({"only": ["Vivify"]}) == {0, 1, 2, 3}  # the seed's map 11 is never listed
+    assert kept({"only": ["Vivify", "Chroma"]}) == set(range(8))
+    assert kept({"exclude": ["Chroma"]}) == {8, 9, 10}
+    assert kept({}) == set(range(11))
+
+
+def test_same_as_seed_keeps_the_charts_that_include_all_the_seed_charts_mods(tmp_path):
+    from octantvector.common.filters import catalog, why_bad_value
+    db = mods_db(tmp_path)
+    item = next(f for f in catalog(db.manifest) if f["id"] == "db.mods")
+    assert why_bad_value(item, {"sameAsSeed": True}) is None
+    assert why_bad_value(item, {"sameAsSeed": False}) and why_bad_value(item, {"sameAsSeed": True, "only": []})
+    same = {**ONE_SONG_EACH, "filters": {"db.mods": {"sameAsSeed": True}}}
+
+    def kept(i):
+        req = {"seed": seed(H(i), "Standard", "Expert"), "count": 12, "weights": {CHART: 1}}
+        return set(maps_of(recommend(db, [], req, same)))
+    assert kept(0) == {1, 2, 3}  # Vivify (with Chroma and Noodle); the seed's map is never listed
+    assert kept(5) == {0, 1, 2, 3, 4, 6, 7}  # Chroma: other mods may come along (the Vivify maps use Chroma too)
+    assert kept(9) == set(range(12)) - {9}  # no mod: not narrowed
+    # without a seed, sameAsSeed does not narrow and is reported as unused
+    out = recommend(db, [like(0), play(0, "Expert")], {"count": 12, "weights": {CHART: 1}}, same)
+    assert out["ignoredFilters"] == ["db.mods"] and len(out["items"]) == 12

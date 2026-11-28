@@ -144,7 +144,7 @@ def run(cfg, encoder_ids, pool="distribution", n=None, seed=2, retry_errors=Fals
             for i in mapped:
                 _run_map(led, encs[i], stores[i], pending, plan[i], recs)
         heavy = [i for i in plan if encs[i].kind in MAIN_KINDS + ("zip",) and plan[i]]
-        if any(encs[i].kind == "audio" for i in heavy):  # なければ全曲がエラーとして記録されてしまう
+        if any("audio" in encs[i].inputs for i in heavy):  # なければ全曲がエラーとして記録されてしまう
             try:
                 archive.need_ffmpeg()
             except ValueError as ex:

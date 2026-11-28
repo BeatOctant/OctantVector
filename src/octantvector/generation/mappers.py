@@ -12,14 +12,14 @@ NAME = "beatsaver_mappers"
 KEY = f"{NAME}@1"
 
 
-def _accounts(m):
+def accounts(m):
     people = [m.get("uploader")] + list(m.get("collaborators") or ())
     return tuple(sorted({f"beatsaver:{p['id']}" for p in people if isinstance(p, dict) and p.get("id") is not None}))
 
 
 def relation(recs, hashes):
     """マップ `hashes` の (ビューのキー, common/dbformat.py の形の関係の中身)。recs: カタログの {hash: (map, version)}。"""
-    members = {h: ids for h in hashes if h in recs and (ids := _accounts(recs[h][0]))}
+    members = {h: ids for h in hashes if h in recs and (ids := accounts(recs[h][0]))}
     meta = {"role": "mapper", "rows": "maps", "source": "beatsaver:uploader+collaborators",
             "fingerprint": "beatsaver:uploader+collaborators/1", "sources": []}
     return KEY, {"meta": meta, "members": members, "pairs": []}

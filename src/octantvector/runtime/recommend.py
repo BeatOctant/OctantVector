@@ -21,16 +21,15 @@ recommend(db, history, request, params) は 1 人のプレイヤーのために�
      出せない項目は無視して重みと同じく返し、項目が 1 つだけ残れば `weights` と同じく並べる。
      関係のビュー（アーティスト、契約2）は、メンバーのある各基準のマップへの近さの平均をマップに与える。メンバーの
      ないマップは持たない。
-  4. 難易度（skill.py）: プレイヤーのクリアが十分にあるプレイスタイルでは、狙いの目標の距離から許容幅より遠い譜面を
+  4. 候補は母集団の中だけ（契約1 の「絞り込み」、filters.py）: 絞り込みの値（params の `filters` に、要求の
+     `handFilters` を id ごとに重ねる。手札の値が勝つ）で決まる譜面から、要求の `exclude` を除いたもの。好みの基準と
+     起点は、母集団の外にあっても基準に使う。使わなかった利用者の値の id は `ignoredFilters`、手札の値に置き換えた id は
+     `overriddenFilters` で返す。player.outOfRange が exclude なら、`ceilingFeatures` のどれかでプレイヤーの上限を超える
+     譜面と、`floorFeatures` のどれかで下限を下回る譜面（skill.ceilings。直近のクリアから）を外し、広げても戻さない。
+     挑戦の狙いは、目標の近くが少なすぎれば、その中に残る一番難しい譜面を取る。母集団が空でもエラーにせず、あるだけ返す。
+     難易度（skill.py）: プレイヤーのクリアが十分にあるプレイスタイルでは、狙いの目標の距離から許容幅より遠い譜面を
      外し（残りが少なすぎれば最大まで広げる）、残りに目標からの距離につれて大きくなる罰を付ける。クリアの足りない
-     プレイスタイルは絞らない。
-     `revisitDays` が 0 より大きければ、候補を好意のマップのうち最後のプレイがその日数より前のもの（history.revisit）
-     だけにし、既知の除外は当てない（「久しぶり」）。
-     プレイヤーがもう知っているマップは、`includeKnown` でなければ外す。挑戦の狙いでは、目標（法 4.1）を実力の
-     あるプレイスタイルでだけ残すので、実力が追いつけば目標がまた出てくる。
-     `ceiling`（プレイヤーが入れる）があれば、`ceilingFeatures` のどれかでプレイヤーの上限を超える譜面と、
-     `floorFeatures` のどれかで下限を下回る譜面（skill.ceilings。直近のクリアから）を、どの手札でも外し、広げても
-     戻さない。挑戦の狙いは、目標の近くが少なすぎれば、その下に残る一番難しい譜面を取る。
+     プレイスタイルは絞らない。ジャンルの語で残す割合（`genreTopShare`）は、母集団のマップのうちで数える。
   5. 各マップの上位 `chartsPerMap` の譜面、各曲の上位 `mapsPerSong` のマップ、各アーティストの上位 `mapsPerArtist`
      のマップ、そして全体の上位 `count`。通るものが少なければ少なく返す。2 つのマップが同じ曲なのは、音楽のビューの
      平均コサインが `sameSongCosine` 以上（1 曲のほかの作者のマップは音声がほぼ同じで、そうしないと一覧を埋める）で、
@@ -40,7 +39,7 @@ recommend(db, history, request, params) は 1 人のプレイヤーのために�
      マップが同じアーティストなのは、アーティストの組が同じとき。アーティストのないマップには上限をかけない。名前は
      使わない（OctantSpecs 法 3.2 と 3.4）。
 `narrow`（`weights` と同じ形の重み付きのビュー）があれば、候補をまず、そのビューで同じ基準に一番近い
-`narrowTopMaps` のマップに絞り（もう外したマップは枠を取らない）、残りを上と同じく `weights` で並べる。難易度の
+`narrowTopMaps` のマップに絞り（母集団の外のマップと、もう外したマップは枠を取らない）、残りを上と同じく `weights` で並べる。難易度の
 許容幅を広げても `count` より少なければ、十分に残るかすべてのマップが入るまで、絞るマップの数に `narrowWiden` を
 掛ける（まれなプレイスタイルは、一番近いマップの中に譜面が少ない）:「音で近く、譜面で並べる」（扱い方
 narrow_then_rank）。DB か基準が出せない名前は無視して重みと同じく返す。
@@ -59,13 +58,17 @@ narrow_then_rank）。DB か基準が出せない名前は無視して重みと�
 曲とアーティストの上限は一覧全体にかかる。項目の理由は、それを選んだ起点からのもの。起点がなければ何もしない。
 同じ DB、履歴、要求、params なら結果は同じ。点は入れない: 理由は表示のためだけ（憲法の原則 4 と 6）。
 """
+import math
+
 import numpy as np
 
 from ..common import charts as chartids
 from ..common.hands import view_keys
 from . import history as hist_mod
 from . import skill as skill_mod
+from ..common.filters import catalog, merge
 from ..common.params import AIMS, resolve, why_invalid
+from .filters import population
 
 TASTE_ROLES = ("music", "chart", "meta")
 
@@ -172,7 +175,7 @@ def _view_scores(db, view, ref):
             m = styles == style
             out[rows[m]] = x[m] @ q
             has[rows[m]] = True
-        return out, has
+        return out, has & np.isfinite(out)
     per_map, has_map = np.zeros(len(db.hashes)), np.zeros(len(db.hashes), bool)
     if view in db.relations:
         rows, s = db.relations[view].rows, ref
@@ -182,7 +185,9 @@ def _view_scores(db, view, ref):
     per_map[rows], has_map[rows] = s, True
     m = db.chart_map_array()
     ok = m >= 0
-    return np.where(ok, per_map[m], 0.0), ok & has_map[m]
+    out = np.where(ok, per_map[m], 0.0)
+    # 値が有限でない（DB のベクトルに NaN や inf がある）ところは、そのビューの点がないものとして扱う。DB の値は変えない
+    return out, ok & has_map[m] & np.isfinite(out)
 
 
 def _references(db, views, ref_maps, ref_charts):
@@ -322,25 +327,32 @@ def _taste_word(db, words, liked):
         on = np.isin(rows, [db.pos[h] for h in liked])
         if on.any():
             mean = float(x[on, dim].mean())
+            if not math.isfinite(mean):  # 比べられない（DB の値に NaN や inf がある）語は選ばない
+                continue
             if best is None or mean > best[0]:
                 best = (mean, w)
     return None if best is None else best[1]
 
 
-def _genre_maps(db, word, share):
+def _genre_maps(db, word, share, pop_maps):
+    """語に一番近い `share` の割合のマップ。割合は、母集団のマップ（`pop_maps`: マップの行のマスク）のうちで数える。"""
     g = db.genres()
     if word not in g:
         raise RequestError(f"genre word {word!r} is not in DB {db.version}; words: {sorted(g)}")
     view, dim = g[word]
     x, rows = db.views[view]
-    s = x[:, dim]
+    inside = pop_maps[rows]
+    x, rows = x[inside], rows[inside]
+    if not len(rows):
+        return set()
+    s = np.asarray(x[:, dim], np.float64)
     keep = max(1, int(round(len(s) * share)))
     top = np.argsort(-s, kind="stable")[:keep]
     return {db.hashes[int(rows[n])] for n in top}
 
 
 def _today():
-    """「久しぶり」の日数を数える今日（UTC の日付。プレイの `at` は UTC、契約3）。試験で差し替える。"""
+    """最後に遊んでからの日数を数える今日（UTC の日付。プレイの `at` は UTC、契約3）。試験で差し替える。"""
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).date()
 
@@ -360,13 +372,24 @@ def recommend(db, history, request, params=None):
     weights, ignored = _weights(db, wanted)
     default = _weights(db, None)[0]
     ex_maps, ex_charts = _exclusions(db, request.get("exclude"))
-    # 「久しぶり」（revisitDays）: 候補を、好意のマップのうち最近遊んでいないものだけにする。どれも既知のマップなので、
-    # 既知の除外は当てない（削除したマップは hist.revisit が外す）
-    revisit = hist.revisit(int(p["revisitDays"]), _today()) if int(p["revisitDays"]) > 0 else None
-    # 目標（法 4.1）は挑戦の狙いの候補に残す。実力が追いついたら戻ってくるように
-    goals = hist.goals() if request.get("difficulty") == "challenge" and not p["includeKnown"] else set()
-    if not p["includeKnown"] and revisit is None:
-        ex_maps |= hist.known() - goals
+    try:
+        used, ignored_filters, overridden = merge(catalog(db.manifest), p["filters"], request.get("handFilters"))
+    except ValueError as e:
+        raise RequestError(str(e)) from None
+    if request.get("seed") is None:  # 起点のない要求では「起点と同じ」は絞れない: 使わずに知らせる
+        unseeded = [k for k, v in used.items() if isinstance(v, dict) and "sameAsSeed" in v]
+        for k in unseeded:
+            del used[k]
+        ignored_filters = sorted(set(ignored_filters) | set(unseeded))
+    filt = (ignored_filters, overridden)
+    chart_map = db.chart_map_array()
+    # 起点の行は絞り込み（`sameAsSeed`）にも要る。置き換えの記録は下で起点を読むときに付ける
+    seed_row = _seed_chart(db, request["seed"], [])[1] if request.get("seed") is not None else None
+    pop, caps = population(db, hist, used, p, _today(), seed_row)
+    pop &= ~_map_mask(db, ex_maps)[np.maximum(chart_map, 0)]
+    pop[sorted(ex_charts)] = False
+    pop_maps = np.zeros(len(db.hashes), bool)
+    pop_maps[chart_map[pop]] = True
     allowed_maps = None
 
     def played_charts(maps):
@@ -384,9 +407,8 @@ def recommend(db, history, request, params=None):
     word = request.get("genre")  # 一覧を絞るジャンルの語。あれば（各項目の理由がそれを示す）
     if request.get("seed") is not None:
         if request.get("genre") is not None:  # 起点があれば、語は絞るだけ:「これに近く、そのジャンルで」
-            allowed_maps = _genre_maps(db, request["genre"], float(p["genreTopShare"]))
+            allowed_maps = _genre_maps(db, request["genre"], float(p["genreTopShare"]), pop_maps)
         seed_map, seed_row = _seed_chart(db, request["seed"], replaced)
-        ex_maps.add(seed_map)
         ref_maps, ref_charts = [seed_map], [seed_row]
         weights, refs = _settle(db, wanted, weights, _references(db, weights, [seed_map], [seed_row]), ignored,
                                 default, lambda w: _references(db, w, [seed_map], [seed_row]))
@@ -402,7 +424,7 @@ def recommend(db, history, request, params=None):
             scored = taste(refs, p["minViewWeight"])
     else:
         if request.get("genre") is not None:
-            allowed_maps = _genre_maps(db, request["genre"], float(p["genreTopShare"]))
+            allowed_maps = _genre_maps(db, request["genre"], float(p["genreTopShare"]), pop_maps)
             recent = [pl.hash for pl in hist.plays[-int(p["recentPlays"]):]]
             ref_maps = sorted(set(recent) & liked)
             default = _even(db, ("music",))
@@ -410,12 +432,12 @@ def recommend(db, history, request, params=None):
         elif request.get("genreFrom") is not None:
             word = _taste_word(db, request["genreFrom"], liked)
             if word is not None:
-                allowed_maps = _genre_maps(db, word, float(p["genreTopShare"]))
+                allowed_maps = _genre_maps(db, word, float(p["genreTopShare"]), pop_maps)
             ref_maps = sorted(liked)
         else:
             ref_maps = sorted(liked)
         if not ref_maps or not weights:
-            return _result(db, [], replaced, {}, hist, ignored, word)
+            return _result(db, [], replaced, {}, hist, ignored, word, filt)
         ref_charts = played_charts(set(ref_maps))
         weights, refs = _settle(db, wanted, weights, _references(db, weights, ref_maps, ref_charts), ignored, default,
                                 lambda w: _references(db, w, ref_maps, ref_charts))
@@ -427,7 +449,9 @@ def recommend(db, history, request, params=None):
             refs = _references(db, weights, [db.hashes[db.chart_map_array()[row]]], [row])
             return taste(refs, p["minViewWeight"]) if refs else None
 
-    narrowed = _narrow(db, request["narrow"], ref_maps, ref_charts, ex_maps, ignored, p) if request.get("narrow") else None
+    if request.get("seed") is not None:
+        pop &= db.chart_map_array() != db.pos[seed_map]  # 起点のマップは出さない
+    narrowed = _narrow(db, request["narrow"], ref_maps, ref_charts, pop, ignored, p) if request.get("narrow") else None
 
     difficulty = request.get("difficulty", "normal")
     if difficulty in (None, "auto"):
@@ -437,13 +461,9 @@ def recommend(db, history, request, params=None):
     skills = skill_mod.estimate(db, hist, p)
     targets = {s: st.target(difficulty) for s, st in skills.items()}
 
-    chart_map = db.chart_map_array()
-    cand = scored.ok & ~_map_mask(db, ex_maps)[chart_map]
-    cand[sorted(ex_charts)] = False
+    cand = scored.ok & pop
     if allowed_maps is not None:
         cand &= _map_mask(db, allowed_maps)[chart_map]
-    if revisit is not None:
-        cand &= _map_mask(db, revisit)[chart_map]
     if request.get("seed") is not None:  # 起点のプレイスタイルだけ: マップのビューはマップのどの譜面にも同じ値を与える
         cand &= db.play_style_array() == db.play_styles[seed_row]
     in_narrow = None
@@ -457,15 +477,6 @@ def recommend(db, history, request, params=None):
         skilled[st.rows], dist[st.rows] = True, d
         z[st.rows] = np.abs(d - targets[style][1]) / st.sd
     cand &= ~skilled | np.isfinite(dist)
-    cand &= skilled | ~_map_mask(db, goals)[chart_map]  # 目標は、実力で見分けられるプレイスタイルでだけ
-    caps = skill_mod.ceilings(db, hist, p) if p["ceiling"] else {}
-    if caps:
-        styles = db.play_style_array()
-        for style, cap in caps.items():
-            rows = np.flatnonzero(styles == style)
-            for f, (low, top) in cap.items():
-                v = db.chart_metrics[f][rows]
-                cand[rows[(v < low) | (v > top)]] = False  # 値のない譜面は残す
 
     def diff(c):
         if not skilled[c]:
@@ -500,14 +511,14 @@ def recommend(db, history, request, params=None):
             tol = min(tol_max, tol + 0.5)
             picked = pick(within, tol)
         if len(picked) < count and caps and difficulty == "challenge":
-            # 上限の下では、挑戦の目標が上限より上にあり得る: 残りを点で取る。点の罰は目標に一番近い譜面（上限の下に残る一番
-            # 難しいもの）を先に置く
+            # 実力の範囲の中では、挑戦の目標が上限より上にあり得る: 残りを点で取る。点の罰は目標に一番近い譜面（範囲の中に
+            # 残る一番難しいもの）を先に置く
             picked = pick(within, np.inf)
         if len(picked) >= count or in_narrow is None or top >= len(narrowed):
             break
         top *= max(2, int(p["narrowWiden"]))  # 絞ったマップの中に少なすぎる（まれなプレイスタイル）: もっと取る
     picked = [(c, db.hashes[chart_map[c]], parts[c], diff(c)) for c in picked]
-    return _result(db, picked, replaced, {s: t[0] for s, t in targets.items()}, hist, ignored, word)
+    return _result(db, picked, replaced, {s: t[0] for s, t in targets.items()}, hist, ignored, word, filt)
 
 
 def _mix_weights(history, hands, prior):
@@ -615,12 +626,13 @@ def _mixed(db, history, request, params, p):
     ignored = []
     for h in hands:
         ignored.extend(n for n in results[h]["ignoredWeights"] if n not in ignored)
+    filters = {k: sorted({f for h in hands for f in results[h][k]}) for k in ("ignoredFilters", "overriddenFilters")}
     aims = {}
     for h in hands:  # プレイスタイルの狙い: 手札の狙いが違えば最初の手札のもの（各項目は自分のものを言う）
         for style, aim in results[h]["aims"].items():
             aims.setdefault(style, aim)
     return {"dbVersion": db.version, "items": [{**it, "rank": n} for n, it in enumerate(picked, 1)], "aims": aims,
-            "replaced": replaced, "ignoredWeights": ignored, "unknownEvents": first["unknownEvents"],
+            "replaced": replaced, "ignoredWeights": ignored, **filters, "unknownEvents": first["unknownEvents"],
             "mix": {h: {"weight": round(weights[h], 4), "places": places[h], "given": filled[h]} for h in hands}}
 
 
@@ -631,8 +643,8 @@ def _map_mask(db, hashes):
     return out
 
 
-def _narrow(db, wanted, ref_maps, ref_charts, ex_maps, ignored, p):
-    """外していないすべてのマップを、`narrow` のビューで基準に近い順に（recommend は最初の `narrowTopMaps` を残し、譜面が
+def _narrow(db, wanted, ref_maps, ref_charts, pop, ignored, p):
+    """母集団（`pop`: 譜面の行のマスク）の譜面を持つすべてのマップを、`narrow` のビューで基準に近い順に（recommend は最初の `narrowTopMaps` を残し、譜面が
     少なすぎればもっと残す）。そこのどの名前も出せなければ None（その名前は `ignored` に入り、何も絞らない）。"""
     weights = _split(db, wanted)[0]
     refs = _references(db, weights, ref_maps, ref_charts)
@@ -642,7 +654,7 @@ def _narrow(db, wanted, ref_maps, ref_charts, ex_maps, ignored, p):
         return None
     taste = _taste(db, weights, refs, p["minViewWeight"])
     chart_map = db.chart_map_array()
-    keep = taste.ok & ~_map_mask(db, ex_maps)[chart_map]
+    keep = taste.ok & pop
     best = np.full(len(db.hashes), -np.inf)
     np.maximum.at(best, chart_map[keep], taste.score[keep])
     maps = np.flatnonzero(np.isfinite(best))
@@ -744,7 +756,7 @@ def _pick(db, cand, skilled, z, score, tol, count, per_map, songs, prior=()):
     return out
 
 
-def _result(db, picked, replaced, aims, hist, ignored, word=None):
+def _result(db, picked, replaced, aims, hist, ignored, word=None, filt=((), ())):
     """aims: {プレイスタイル: 使った狙い}。そこにないプレイスタイルは難易度で絞らなかった（クリアが少なすぎる）。
     word: 一覧を絞ったジャンルの語（頼まれたか、`genreFrom` が選んだ）。どの項目の理由にも示す。"""
     items, nps = [], db.chart_metrics.get("nps")
@@ -762,7 +774,7 @@ def _result(db, picked, replaced, aims, hist, ignored, word=None):
         v = None if nps is None or not np.isfinite(nps[c]) else round(float(nps[c]), 4)
         items.append({"hash": h, "characteristic": ch, "difficulty": d, "rank": rank, "nps": v, "reason": reason})
     return {"dbVersion": db.version, "items": items, "aims": aims, "replaced": replaced, "ignoredWeights": ignored,
-            "unknownEvents": hist.unknown}
+            "ignoredFilters": list(filt[0]), "overriddenFilters": list(filt[1]), "unknownEvents": hist.unknown}
 
 
 def describe(db, history, params=None):

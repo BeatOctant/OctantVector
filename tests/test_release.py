@@ -378,7 +378,7 @@ def test_a_charts_table_without_play_style_is_refused(world):
     _, _, _, out = world
     t = pq.read_table(out / "charts.parquet")
     pq.write_table(t.drop(["play_style"]), out / "charts.parquet")
-    with pytest.raises(DBError, match="no column play_style .*before OctantVector 0.14.0"):
+    with pytest.raises(DBError, match="no column play_style .*an older OctantVector"):
         dbformat.read_charts(out / "charts.parquet")
 
 
@@ -521,6 +521,26 @@ def test_read_info_says_what_info_says_from_the_manifest_alone(world):
         open_db(out)
 
 
+def test_read_presets_lists_what_presets_lists_from_the_manifest_alone(world, tmp_path):
+    from octantvector.runtime import presets, read_presets
+    _, _, _, out = world
+    assert read_presets(out) == presets(open_db(out))  # the default hand
+    m = json.loads((out / "manifest.json").read_text())
+    m["presets"] = [{"id": "music", "label": "曲", "inputs": [{"kind": "seed"}], "handling": "near",
+                     "knobs": {"weights": {CP: 1}}},
+                    {"id": "missing", "label": "ない", "inputs": [], "handling": "near",
+                     "knobs": {"weights": {"nothing_x": 1}}}]
+    (out / "manifest.json").write_text(json.dumps(m))
+    assert [p["id"] for p in read_presets(out)["presets"]] == ["music"]
+    assert read_presets(out) == presets(open_db(out))
+    # No file but the manifest is read: a damaged view still lists the hands; opening it is refused
+    view = out / m["views"][CP]["file"]
+    view.write_bytes(view.read_bytes() + b"x")
+    assert [p["id"] for p in read_presets(out)["presets"]] == ["music"]
+    with pytest.raises(DBError):
+        read_presets(tmp_path / "nothing")
+
+
 def test_read_info_refuses_what_open_db_refuses_from_the_manifest(world, tmp_path):
     _, _, _, out = world
     with pytest.raises(DBError):
@@ -548,9 +568,11 @@ def test_a_genre_view_lists_its_words_and_a_hand_can_curate_them(world, cfg, tmp
     new, _ = next_day(tmp_path, cfg, presets=hands, full=True)
     m = json.loads((new / "manifest.json").read_text())
     assert m["views"][MT]["role"] == "genre" and m["views"][MT]["genres"] == words
-    from octantvector.runtime import presets
+    from octantvector.runtime import presets, read_presets
     listed = presets(open_db(new))["presets"]
     assert [o["label"] for o in listed[0]["inputs"][0]["options"]] == ["ロック", "メタル"]  # 演歌 is not a word here
+    # the same hands without opening the DB (the manifest alone says them)
+    assert read_presets(new) == presets(open_db(new))
 
 
 def test_a_chart_row_follows_the_column_names():
@@ -562,7 +584,8 @@ def test_a_chart_row_follows_the_column_names():
     assert len(row) == len(dbformat.CHART_COLS)
     assert row["characteristic"] == "Standard" and row["difficulty"] == "Expert" and row["njs"] == 18
     assert row["play_style"] == charts.play_style("Standard")
-    assert all(row[c] is None for c in row if c not in ("characteristic", "difficulty", "njs", "play_style"))
+    assert row["mods"] == []
+    assert all(row[c] is None for c in row if c not in ("characteristic", "difficulty", "njs", "play_style", "mods"))
 
 
 def test_a_chart_without_colour_notes_does_not_change_in_every_diff(world, cfg, monkeypatch):
@@ -578,3 +601,104 @@ def test_a_chart_without_colour_notes_does_not_change_in_every_diff(world, cfg, 
     assert set(t["nps"]) == {None} and any(j is not None for j in t["jd"])
     _, diff = dbrelease.release(config.load(), VIEWS, cal, built_at=AT + timedelta(days=2), log=io.StringIO())
     assert json.loads((diff / "manifest.json").read_text())["counts"]["replaced"] == 0
+
+
+def test_the_mods_of_each_chart_and_the_filters_go_into_the_db_and_ride_a_diff(world, cfg, tmp_path):
+    """charts.parquet `mods` holds the catalogue's flags per difficulty (a missing flag is not used; Cinema is left
+    out), and the manifest declares every db filter this OctantVector writes, counted from the rows (contract 2)."""
+    tmp, _, _, base = world
+    m = json.loads((base / "manifest.json").read_text())
+    assert m["filters"] == {"db.length": {"min": 100.0, "max": 100.0}, "db.mods": {"choices": []}, "db.mapper": {}}
+    maps = test_world.maps
+    maps[1]["versions"][0]["diffs"][0].update(chroma=True, ne=True, me=True, cinema=True, vivify=True)
+    maps[2]["versions"][0]["diffs"][0].update(chroma=True, ne=False, cinema=True)
+    write_world(tmp, maps[:30], [H(i) for i in range(1, 31)])
+    new, diff = next_day(tmp_path, cfg)
+    t = pq.read_table(new / "charts.parquet").to_pydict()
+    mods = dict(zip(t["hash"], t["mods"]))
+    every = ["Chroma", "Noodle Extensions", "Mapping Extensions", "Vivify"]  # in OctantVector's order, not by name
+    assert mods[H(2)] == every and mods[H(3)] == ["Chroma"] and mods[H(4)] == []
+    declared = {"db.length": {"min": 100.0, "max": 100.0}, "db.mods": {"choices": every}, "db.mapper": {}}
+    assert json.loads((new / "manifest.json").read_text())["filters"] == declared
+    dm = json.loads((diff / "manifest.json").read_text())
+    assert dm["filters"] == declared and dm["counts"]["replaced"] == 2
+    applied = apply_diff(base, diff, tmp_path / "host" / dm["dbVersion"])
+    assert json.loads((applied / "manifest.json").read_text())["filters"] == declared
+    db = open_db(applied)
+    assert db.filter_values["db.mods"][db.chart_pos[ck(H(2))]] == every
+
+
+def test_a_db_without_the_mods_column_opens_without_the_mods_filter(world, cfg, tmp_path):
+    """The recommender reads a DB whose charts.parquet has no mods (and whose manifest does not declare db.mods): the
+    mods filter is not listed, the rest is used (contract 2: only the declared items are offered)."""
+    from octantvector.runtime.presets import presets
+    _, _, _, base = world
+    t = pq.read_table(base / "charts.parquet")
+    pq.write_table(t.drop(["mods"]), base / "charts.parquet")
+    m = json.loads((base / "manifest.json").read_text())
+    m["files"]["charts.parquet"] = dbformat.sha256(base / "charts.parquet")
+    del m["filters"]["db.mods"]
+    (base / "manifest.json").write_text(json.dumps(m))
+    db = open_db(base)
+    ids = [f["id"] for f in presets(db)["filters"]]
+    assert "db.length" in ids and "db.mods" not in ids and "nps" in db.chart_metrics
+    m["filters"]["db.mods"] = {"choices": []}  # declared, but the column is missing: the DB is not opened
+    (base / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(DBError, match="no column mods"):
+        open_db(base)
+
+
+@pytest.mark.parametrize("table, column", [("charts", "mods"), ("maps", "mapper_ids")])
+def test_a_base_without_a_filter_column_needs_a_full(world, cfg, tmp_path, table, column):
+    _, _, _, base = world
+    t = pq.read_table(base / f"{table}.parquet")
+    pq.write_table(t.drop([column]), base / f"{table}.parquet")
+    m = json.loads((base / "manifest.json").read_text())
+    m["files"][f"{table}.parquet"] = dbformat.sha256(base / f"{table}.parquet")
+    (base / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(dbformat.FormatError, match=f"no column {column} .*--full"):
+        next_day(tmp_path, cfg)
+    new, diff = next_day(tmp_path, cfg, full=True)
+    assert diff is None and column in pq.read_schema(new / f"{table}.parquet").names
+
+
+def test_the_map_lengths_are_the_measured_ones_or_else_the_catalogues_unless_impossible(world, cfg, tmp_path):
+    """maps.parquet duration_s: the length measured from the song file (song_length) where it is stored, else the
+    catalogue's. Only a length that cannot exist (0 or less, not finite: a broken file) is left empty; a long one stays."""
+    tmp, _, _, _ = world
+    maps = test_world.maps
+    maps[2]["metadata"]["duration"] = 0
+    maps[3]["metadata"]["duration"] = 10 ** 7
+    maps[4]["metadata"]["duration"] = 0
+    write_world(tmp, maps[:30], [H(i) for i in range(1, 31)])
+    s = Store(get("song_length"), tmp / "store")
+    s.add(H(1), np.array([123.5], np.float32))  # BeatSaver says 100
+    s.add(H(5), np.array([61.0], np.float32))  # BeatSaver says 0
+    s.flush()
+    new, _ = next_day(tmp_path, cfg)
+    t = pq.read_table(new / "maps.parquet", columns=["hash", "duration_s"]).to_pydict()
+    length = dict(zip(t["hash"], t["duration_s"]))
+    assert length[H(1)] == 123.5 and length[H(5)] == 61.0 and length[H(2)] == 100.0
+    assert length[H(3)] is None and length[H(4)] == 1e7
+    assert json.loads((new / "manifest.json").read_text())["filters"]["db.length"] == {"min": 61.0, "max": 1e7}
+
+
+def test_the_song_length_is_the_decoded_samples_over_the_rate(monkeypatch):
+    """Counted without keeping the samples, so a song longer than the audio views' limit is measured too."""
+    import wave
+    from octantvector.generation import archive
+    e = get("song_length")
+    assert e.kind == "zip" and e.rows == "maps" and e.dim == 1
+    b = io.BytesIO()
+    with wave.open(b, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(8000)
+        w.writeframes(np.zeros((8000 * 3 + 4000) * 2, "<i2").tobytes())
+    assert archive.song_seconds(b.getvalue()) == 3.5
+    monkeypatch.setattr(archive, "MAX_SONG_S", 1)
+    assert archive.song_seconds(b.getvalue()) == 3.5
+    with pytest.raises(ValueError):
+        archive.song_seconds(b"not a song")
+    # a header that claims more than the file holds: the length is what plays (what can be read)
+    data = bytearray(b.getvalue())
+    data[40:44] = (8000 * 4 * 100).to_bytes(4, "little")  # the data chunk claims 100 s
+    assert archive.song_seconds(bytes(data)) == 3.5

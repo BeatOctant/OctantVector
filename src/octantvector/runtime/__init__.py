@@ -17,9 +17,15 @@
                                                SeedNotInDBError の一種の SeedNotEmbeddedError）
   presets(db)                                  presets.py: この DB とこの OctantVector が出せる手札。DB のマニフェスト
                                                のものか、同梱の既定
+  read_presets(path)                           presets.py: presets(open_db(path)) と同じ手札を、開かずにマニフェストだけ
+                                               から（開いていない DB の手札を見せるため。エラーは read_info と同じ）
   expand_preset(db, request)                   presets.py: 手札を名指す要求を契約1 の条件にする（一覧にない id は
                                                RequestError の一種の UnknownPresetError）
   describe(db, history, params)                recommend.py: プレイヤーの表示用の要約
+  charts(db, hashes)                           dbvalues.py: hash ごとの、DB にあるマップの作者のアカウントと譜面ごとの
+                                               値（表示のため。DB にない hash は unknown、旧版を現行版で代用しない）
+  count(db, filters)                           dbvalues.py: db の絞り込みに合う DB のマップと譜面の数（player の
+                                               絞り込みと合わない値は ignoredFilters）
   plan_update(index, local_version)            update.py: 契約5（OctantHarvest to OctantCompass）の索引から取る項目
                                                （索引の indexVersion がこの OctantVector の読めないものなら
                                                VersionError）
@@ -35,10 +41,11 @@
 """
 # 推薦 API の版（OctantSpecs contracts/engine-runtime.md、版の付け方）。パッケージの版とは別なので、API を
 # 保つ実装の変更ではそのまま
-API_VERSION = "1.1"
+API_VERSION = "2.1"
 
 from .db import DB, DBError, VersionError, apply_diff, open_db, read_info, search  # noqa: F401
 from .recommend import RequestError, SeedNotEmbeddedError, SeedNotInDBError, describe, recommend  # noqa: F401
-from .presets import UnknownPresetError, expand_preset, presets  # noqa: F401
+from .dbvalues import charts, count  # noqa: F401
+from .presets import UnknownPresetError, expand_preset, presets, read_presets  # noqa: F401
 from .update import apply_update, import_archive, plan_update, unpack  # noqa: F401
 from ..common.signing import SignatureWarning  # noqa: F401

@@ -123,11 +123,21 @@ OctantCompass と同じ手順で、差分を当てて開き、検索する（譜
 .venv/bin/octantvector db host/2026.10.03 1fef --k 10
 ```
 
-カタログだけを使った近傍品質の評価:
+似た曲探しの質の評価（個人のデータは使わない）:
 
 ```bash
 .venv/bin/octantvector eval-neighbours --views clap_htsat_unfused:1
 ```
+
+各マップの近い k マップとの組（`knn`）と、無作為の組（`random`）で、次を比べます。近い組の値が無作為の組よりよければ、似た曲探しはその点で筋のよいマップを返しています。推薦の計算や DB には使わない、評価だけの数字です。
+
+| 項目 | 中身 |
+| --- | --- |
+| `tag_jaccard` | ジャンルのタグの重なり（両方にタグがある組の平均） |
+| `same_artist_pct`・`same_song_pct`・`same_mapper_pct` | 同じアーティスト・同じ曲・同じ譜面の作者の組の割合（%） |
+| `max_nps_gap` | 2 つのマップの最大 NPS（Standard の譜面の、譜面のファイルから測った NPS の最大。`chart_timing` を計算したストアが要る）の差の、組ごとの中央値。NPS が数千を超えるジョーク譜面があるので、平均ではなく中央値 |
+| `bpm_gap` | 2 つのマップの BPM（カタログの値）の差の、組ごとの中央値（BPM にも極端な値のマップがあるので中央値） |
+| `nk_skew`・`nk_max`・`never_retrieved_pct`・`top1pct_share` | 近い組に引かれる回数の偏り（ハブ）。`knn` だけ |
 
 結果には、起点の upvote ごとの内訳（`by_upvotes`）も入ります。`--isolation-view` を付けると、起点がそのビューでどれだけ孤立しているか（近い k マップとの平均の近さ）ごとの内訳（`by_isolation`）も出ます。ビューの組み合わせを比べるときは `--isolation-view` を同じにします（同じ起点の組で比べるため）:
 

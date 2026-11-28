@@ -13,7 +13,8 @@ HANDS = [
      "handling": "near", "knobs": {}},
     {"id": "chart_genre", "label": "曲調も近いマップ", "inputs": [{"kind": "seed"}], "handling": "narrow_then_rank",
      "knobs": {"narrow": {"music_x": 1}, "rank": {"chart_x": 1}}},
-    {"id": "again", "label": "久しぶり", "inputs": [], "handling": "near", "knobs": {"params": {"includeKnown": True}}},
+    {"id": "again", "label": "久しぶり", "inputs": [], "handling": "near",
+     "knobs": {"filters": {"player.known": "only", "player.liked": "only", "player.daysSincePlayed": {"min": 30}}}},
 ]
 
 
@@ -96,7 +97,12 @@ def test_expand_turns_a_hand_into_conditions(hands):
     assert expand_preset(hands, {"preset": "song", "seed": seed, "count": 5}) == {
         "seed": seed, "count": 5, "weights": {"music_x": 1}, "difficulty": "auto"}
     assert expand_preset(hands, {"preset": "genre", "choices": {"genre": "rock"}})["genre"] == "rock"
-    assert expand_preset(hands, {"preset": "again"})["params"] == {"includeKnown": True}
+    assert expand_preset(hands, {"preset": "again"})["handFilters"] == {
+        "player.known": "only", "player.liked": "only", "player.daysSincePlayed": {"min": 30}}
+    # the hand alone decides handFilters: one sent by the caller is dropped, and a hand without filters has none
+    assert expand_preset(hands, {"preset": "again", "handFilters": {"player.known": "exclude"}})["handFilters"][
+        "player.known"] == "only"
+    assert "handFilters" not in expand_preset(hands, {"preset": "song", "seed": seed, "handFilters": {"x": 1}})
     hands.manifest["presets"] = HANDS + [{"id": "yours", "label": "好み", "inputs": [], "handling": "near",
                                           "knobs": {"genreFrom": ["jpop"], "weights": {"music_x": 1}}}]
     assert expand_preset(hands, {"preset": "yours"})["genreFrom"] == ["jpop"]
@@ -286,5 +292,49 @@ def test_all_is_a_near_knob_of_two_or_more_view_groups_and_stands_in_for_weights
         assert expand_preset(db, {"preset": "both", "seed": seed})["all"] == both["knobs"]["all"]
         own = expand_preset(db, {"preset": "both", "seed": seed, "weights": {"music_x": 1}})
         assert own["weights"] == {"music_x": 1} and "all" not in own  # the caller's weights stand for the hand's all
+    finally:
+        del db.manifest["presets"]
+
+
+def test_the_list_carries_the_filters_and_a_hand_with_a_bad_filters_knob_is_left_out(db):
+    """Contract 1 (Filters): the player filters, then the db filters the manifest offers; a hand's filters knob must
+    name listed filters with values that fit, and params.filters is no knob (2026-11-14)."""
+    listing = presets(db)
+    assert [f["id"] for f in listing["filters"]][:3] == ["player.known", "player.goal", "player.liked"]
+    assert all(f["source"] == "player" for f in listing["filters"])
+    days = next(f for f in listing["filters"] if f["id"] == "player.daysSincePlayed")
+    assert days["type"] == "range" and days["unit"] == "days" and "default" not in days
+    db.manifest["presets"] = HANDS + [
+        {"id": "len", "label": "短い", "inputs": [], "handling": "near", "knobs": {"filters": {"db.length": {"max": 90}}}},
+        {"id": "mode", "label": "変", "inputs": [], "handling": "near", "knobs": {"filters": {"player.outOfRange": "only"}}},
+        {"id": "inparams", "label": "旧", "inputs": [], "handling": "near",
+         "knobs": {"params": {"filters": {"player.known": "only"}}}},
+    ]
+    try:
+        listed = [p["id"] for p in presets(db)["presets"]]
+        assert "again" in listed and not {"len", "mode", "inparams"} & set(listed)
+        db.manifest["filters"] = {"db.length": {"min": 4.0, "max": 3600.0}}
+        listing = presets(db)
+        assert "len" in [p["id"] for p in listing["presets"]]
+        length = listing["filters"][-1]
+        assert length == {"id": "db.length", "source": "db", "type": "range", "unit": "seconds", "rows": "maps",
+                          "label": {"en": "Length", "ja": "長さ"}, "min": 4.0, "max": 3600.0}
+    finally:
+        del db.manifest["presets"]
+        db.manifest.pop("filters", None)
+
+
+def test_a_mixed_hand_puts_its_filters_on_each_hand_under_the_hands_own(db):
+    hands = [dict(h) for h in MIXED]
+    hands[1] = {**hands[1], "knobs": {**hands[1]["knobs"], "filters": {"player.known": "include"}}}
+    hands[4] = {**hands[4], "knobs": {**hands[4]["knobs"], "filters": {"player.known": "exclude", "player.goal": "only"}}}
+    db.manifest["presets"] = hands
+    try:
+        seed = {"hash": H(1), "characteristic": "Standard", "difficulty": "Hard"}
+        out = expand_preset(db, {"preset": "mixed", "seed": seed, "handFilters": {"player.liked": "only"}})
+        assert "handFilters" not in out
+        subs = {m["hand"]: m["request"] for m in out["mix"]}
+        assert subs["song"]["handFilters"] == {"player.known": "exclude", "player.goal": "only"}
+        assert subs["chart"]["handFilters"] == {"player.known": "include", "player.goal": "only"}
     finally:
         del db.manifest["presets"]

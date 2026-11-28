@@ -3,8 +3,9 @@
 「全量」と「前の全量 + 差分」は同じ関数で書かれる。
 
 ファイルによらない DB の中身:
-  maps        {hash: (artist, mapper, duration_s, published_at)}
-  charts      {hash: [(characteristic, difficulty, nps, njs, pass, tech, play_style, njs_play, jd, reaction_s, nps_peak), ...]}。カタログの順
+  maps        {hash: (artist, mapper, duration_s, published_at, mapper_ids)}
+  charts      {hash: [(characteristic, difficulty, nps, njs, pass, tech, play_style, njs_play, jd, reaction_s, nps_peak, mods), ...]}。
+              カタログの順。mods は譜面が使う mod の名前の list（MODS の順）
   superseded  {旧い版の hash: 同じマップの現行版の hash}
   views       {"id@version": {"meta": {...}, "vecs": {key: vector}}}。キーは "maps" の行のビューなら版の hash、
               "charts" の行のビューなら譜面のキー（charts.py）。ベクトルは meta の "dtype" の型: float16 か、次元ごとに
@@ -15,6 +16,8 @@
   calibration 較正の JSON（配列ではなく list）
   presets     マニフェストに入れる手札、または None。差分はいつも一覧全体を運ぶ（なければ null）ので、当てると
               新しい版の手札になる
+  filters     マニフェストの `filters`（その DB が出す db の絞り込みの宣言、common/filters.py の declarations）、または
+              None。差分は手札と同じく運ぶ
   notice      DB の条件とクレジットの 1 つの Markdown の文（マニフェストの `notice`）、または None。差分は手札と同じく
               運ぶ。1 つのビューが出所に負うものは、そのビューの `credits`（meta にある素の文の行の list）なので、
               ビューはどこへ行ってもクレジットを持つ
@@ -51,14 +54,23 @@ from . import charts as chartids
 
 SCHEMA_VERSION = "2.0"  # 2.0: int8 のビュー（meta の "dtype"、"scale"）。1.x の読み手は読み違える
 INDEX_VERSION = "1.1"  # 契約5（OctantHarvest to OctantCompass）の索引（indexVersion）
-MAP_COLS = (("artist", "string"), ("mapper", "string"), ("duration_s", "float64"), ("published_at", "string"))
+# mapper_ids: 譜面の作者の BeatSaver のアカウント（"beatsaver:<id>" の list。関係のビュー beatsaver_mappers@1 のメンバーと
+# 同じ値）。DB を作るときは要るが、推薦側は絞り込み db.mapper でだけ読む
+MAP_COLS = (("artist", "string"), ("mapper", "string"), ("duration_s", "float64"), ("published_at", "string"),
+            ("mapper_ids", "list<string>"))
 CHART_COLS = (("characteristic", "string"), ("difficulty", "string"), ("nps", "float64"),
               ("njs", "float64"), ("pass", "float64"), ("tech", "float64"), ("play_style", "string"),
               ("njs_play", "float64"), ("jd", "float64"), ("reaction_s", "float64"),
-              ("nps_peak", "float64"))
+              ("nps_peak", "float64"), ("mods", "list<string>"))
+# 譜面が使う mod（charts.parquet の mods。BeatSaver のカタログの難易度ごとの印 -> 名前）。Cinema は動画を流すだけで譜面の
+# 作りによらないので入れない
+# charts.parquet の列のうち、絞り込み（マニフェストの filters の宣言）でだけ読むもの。推薦側（read_charts）はなくても
+# DB を開き、その絞り込みを一覧に出さないだけ（宣言のない項目は出さない: 契約2 の互換性のルール）
+FILTER_ONLY_COLS = ("mods",)
+MODS = (("chroma", "Chroma"), ("ne", "Noodle Extensions"), ("me", "Mapping Extensions"), ("vivify", "Vivify"))
 ROW_KINDS = ("maps", "charts")  # ビューの行が指せる表
 FIELDS = ("schemaVersion", "kind", "dbVersion", "builtAt", "baseDbVersion", "diffsSinceFull", "calibrationId",
-          "calibrationFile", "counts", "views", "removedViews", "chartMetrics", "presets", "notice", "files")  # 知っているもの
+          "calibrationFile", "counts", "views", "removedViews", "chartMetrics", "presets", "filters", "notice", "files")  # 知っているもの
 VIEW_FILE_KEYS = ("file", "rowsFile", "membersFile", "pairsFile", "change", "replaces")  # ビューの項目のデータがどこにあるかを示すキー
 # （ビューが何かは示さない）
 VIEW_KINDS = ("vector", "relation")  # 契約2 ビューの種類。"kind" のないビューはベクトルのビュー
@@ -107,7 +119,7 @@ def sha256(p):
 
 def empty():
     return {"maps": {}, "charts": {}, "superseded": {}, "views": {}, "relations": {}, "calibration": None, "presets": None,
-            "notice": None, "chart_metrics": {}, "extra_cols": {"maps": [], "charts": []}, "extra": {}}
+            "filters": None, "notice": None, "chart_metrics": {}, "extra_cols": {"maps": [], "charts": []}, "extra": {}}
 
 
 def row_keys(content, hashes, rows):
@@ -123,9 +135,20 @@ def view_keys_of(content, h, rows):
 
 # ---- 書く ------------------------------------------------------------------------------------------------------
 
+def _arrow(t):
+    """列の型の名前（MAP_COLS・CHART_COLS）の pyarrow の型。"""
+    import pyarrow as pa
+    return pa.list_(pa.string()) if t == "list<string>" else getattr(pa, t)()
+
+
+def _schema(cols, extra=()):
+    import pyarrow as pa
+    return pa.schema([("hash", pa.string())] + [(c, _arrow(t)) for c, t in cols] + list(extra))
+
+
 def _table(cols, rows, hashes, extra=()):
     import pyarrow as pa
-    schema = pa.schema([("hash", pa.string())] + [(c, getattr(pa, t)()) for c, t in cols] + list(extra))
+    schema = _schema(cols, extra)
     data = [[h] + list(r) for h, r in zip(hashes, rows)]
     return pa.table({n: [d[i] for d in data] for i, n in enumerate(schema.names)}, schema=schema)
 
@@ -209,6 +232,8 @@ def write_full(out, content, db_version, built_at, diffs_since_full=0):
                 "views": views, "chartMetrics": content.get("chart_metrics") or {}}
     if content.get("presets"):
         manifest["presets"] = content["presets"]
+    if content.get("filters"):
+        manifest["filters"] = content["filters"]
     if content.get("notice"):
         manifest["notice"] = content["notice"]
     manifest.update(content.get("extra") or {})
@@ -300,7 +325,7 @@ def write_diff(out, base, base_manifest, new, db_version, built_at):
                 "counts": {"added": len(added), "replaced": len(replaced), "deleted": len(deleted),
                            "superseded": len(new["superseded"])},
                 "views": views, "removedViews": removed_views, "chartMetrics": new.get("chart_metrics") or {},
-                "presets": new.get("presets") or None, "notice": new.get("notice") or None, **(new.get("extra") or {})}
+                "presets": new.get("presets") or None, "filters": new.get("filters") or None, "notice": new.get("notice") or None, **(new.get("extra") or {})}
     if cal["id"] != base["calibration"]["id"]:
         manifest["calibrationFile"] = f"calibration/{cal['id']}.json"
         (tmp / "calibration").mkdir()
@@ -435,6 +460,7 @@ def read_content(path, m=None):
     c = empty()
     c["unread"] = [("file", n) for n in sorted(set(m.get("files", {})) - _files(m))]
     maps, c["extra_cols"]["maps"] = _columns(listed(path, m, "maps.parquet"), MAP_COLS)
+    _require(path, maps, MAP_COLS)
     hashes = maps["hash"]
     names = [k for k, _ in MAP_COLS] + [f.name for f in c["extra_cols"]["maps"]]
     c["maps"] = {h: tuple(maps[k][n] for k in names) for n, h in enumerate(hashes)}
@@ -460,6 +486,7 @@ def read_content(path, m=None):
     if m.get("calibrationFile"):
         c["calibration"] = json.loads(listed(path, m, m["calibrationFile"]).read_text())
     c["presets"] = m.get("presets")
+    c["filters"] = m.get("filters")
     c["notice"] = m.get("notice")
     c["chart_metrics"] = m.get("chartMetrics") or {}
     c["extra"] = {k: v for k, v in m.items() if k not in FIELDS}
@@ -473,18 +500,22 @@ def unknown(content):
             + [f"manifest field {k}" for k in content["extra"]])
 
 
-def _chart_columns(path):
+def _require(path, table, cols, optional=()):
+    missing = [c for c, _ in cols if c not in table and c not in optional]
+    if missing:  # 列が足りない DB（古い OctantVector が作った DB）は読まない
+        raise FormatError(f"{path}: no column {', '.join(missing)} (a DB built by an older OctantVector; "
+                          "get a DB built for this version, or release with --full)")
+
+
+def _chart_columns(path, optional=()):
     ch, extra = _columns(path, CHART_COLS)
-    missing = [c for c, _ in CHART_COLS if c not in ch]
-    if missing:  # 列が足りない DB（0.14.0 より前に作った DB）は読まない
-        raise FormatError(f"{path}: no column {', '.join(missing)} (a DB built before OctantVector 0.14.0; "
-                          "get a DB built for this version)")
+    _require(path, ch, CHART_COLS, optional)
     return ch, extra
 
 
 def read_charts(path):
-    """列にした charts.parquet。"""
-    return _chart_columns(path)[0]
+    """列にした charts.parquet（推薦側）。絞り込みでだけ読む列（FILTER_ONLY_COLS）はなくてよい。"""
+    return _chart_columns(path, FILTER_ONLY_COLS)[0]
 
 
 def _newer(a, b):
@@ -535,7 +566,7 @@ def _merged_table(base_path, bm, diff_path, dm, name, cols, extra, keep_base, ta
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
-    schema = pa.schema([("hash", pa.string())] + [(c, getattr(pa, t)()) for c, t in cols] + list(extra))
+    schema = _schema(cols, extra)
     parts = []
     for path, m, keep in ((base_path, bm, keep_base), (diff_path, dm, take_diff)):
         t = pq.read_table(listed(path, m, name))
@@ -681,6 +712,7 @@ def apply_diff(base_path, diff_path, out):
         (tmp / "calibration").mkdir()
         (tmp / cal_file).write_text(json.dumps(cal))
         presets = dm.get("presets") if "presets" in dm else bm.get("presets")
+        filters = dm.get("filters") if "filters" in dm else bm.get("filters")
         notice = dm.get("notice") if "notice" in dm else bm.get("notice")
         manifest = {"schemaVersion": _newer(SCHEMA_VERSION, dm["schemaVersion"]), "kind": "full",
                     "dbVersion": dm["dbVersion"], "builtAt": dm["builtAt"], "baseDbVersion": None,
@@ -690,6 +722,8 @@ def apply_diff(base_path, diff_path, out):
                     "views": views, "chartMetrics": dm.get("chartMetrics") or {}}
         if presets:
             manifest["presets"] = presets
+        if filters:
+            manifest["filters"] = filters
         if notice:
             manifest["notice"] = notice
         manifest.update({k: x for k, x in dm.items() if k not in FIELDS})

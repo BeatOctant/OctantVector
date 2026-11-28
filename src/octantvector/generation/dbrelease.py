@@ -19,7 +19,9 @@ OctantVector の知らないものを持たず（差分ではそれを失う: db
 charts.parquet の Pass と Tech は、`swing_flow` がビューの 1 つかによらず、スイングのシミュレーション（`swing_flow`、
 METRICS）の保存した値。njs は BeatSaver のカタログに書かれたまま残し、NPS とその山、遊ぶときの NJS、ジャンプ距離、
 反応時間は譜面のファイルから測った `chart_timing`（METRICS）の保存した値（カタログの nps は使わない: 負になる譜面がある）。値の保存されていない譜面（別のプレイスタイル、ノーツが少なすぎるか多すぎる、zip に失敗した）
-は空のままにし、manifest.chartMetrics に各列を埋めたビューを書く。版には、承認されたときに後から署名する（api.sign）。
+は空のままにし、manifest.chartMetrics に各列を埋めたビューを書く。maps.parquet の曲の長さは、曲のファイルから測った
+`song_length`（MAP_METRICS）の保存した値で、測っていないマップ（計算していない、デコードできない）はカタログの値。カタログの
+値も、0 以下か有限でなければ（壊れたファイルなど）空にする。存在し得る長さは、どれほど長くてもそのまま入れる。版には、承認されたときに後から署名する（api.sign）。
 """
 import json
 import sys
@@ -40,6 +42,11 @@ from .store import Store
 # charts.parquet の指標の列と、各列を同じ名前の保存した（正規化しない）特徴で埋めるビュー
 MEASURED = ("nps", "njs_play", "jd", "reaction_s", "nps_peak")  # 譜面のファイルから測る列（encoders/chart_timing.py）
 METRICS = {"pass": "swing_flow", "tech": "swing_flow", **{m: "chart_timing" for m in MEASURED}}
+
+
+# maps.parquet の列と、それを測るビュー（保存した値がなければカタログの値）。compute は音声のビューを計算するときに
+# これも計算する（api.compute）
+MAP_METRICS = {"duration_s": "song_length"}
 
 
 def metric_views():
@@ -66,10 +73,11 @@ def build(cfg, view_ids, calibration, log=sys.stderr, relations=()):
     for h in hashes:
         m, v = recs[h]
         md = m.get("metadata", {})  # 曲名は入れない: 特徴にしないため
-        c["maps"][h] = (md.get("songAuthorName"), md.get("levelAuthorName"), _num(md.get("duration")),
-                        v.get("createdAt") or m.get("uploaded"))
+        c["maps"][h] = (md.get("songAuthorName"), md.get("levelAuthorName"), _length(md.get("duration")),
+                        v.get("createdAt") or m.get("uploaded"), list(mappers.accounts(m)))
         c["charts"][h] = [_chart_row(d) for d in v.get("diffs", [])]
     c["chart_metrics"] = _metrics(cfg, c["charts"], log)
+    _map_metrics(cfg, c["maps"], log)
     current_of_key = {recs[h][0]["id"]: h for h in hashes}
     c["superseded"] = {h: current_of_key[k] for h, k in old if k in current_of_key}
     want = set(hashes)
@@ -116,10 +124,12 @@ def build(cfg, view_ids, calibration, log=sys.stderr, relations=()):
 
 
 def _chart_row(d):
-    """カタログの難易度 1 つ -> 譜面の行（dbformat.CHART_COLS の順）。カタログから入れるのは名前、njs、play_style だけ。
-    測る列（MEASURED、nps を含む）とスイングの列は、あとで _metrics が埋める。"""
+    """カタログの難易度 1 つ -> 譜面の行（dbformat.CHART_COLS の順）。カタログから入れるのは名前、njs、play_style、mods
+    だけ。mods は BeatSaver の難易度ごとの印（dbformat.MODS）で、印のキーがないのは使わない。測る列（MEASURED、nps を
+    含む）とスイングの列は、あとで _metrics が埋める。"""
     known = {"characteristic": d.get("characteristic"), "difficulty": d.get("difficulty"), "njs": _num(d.get("njs")),
-             "play_style": charts.play_style(d.get("characteristic"))}
+             "play_style": charts.play_style(d.get("characteristic")),
+             "mods": [name for flag, name in dbformat.MODS if d.get(flag) is True]}
     return tuple(known.get(c) for c, _ in dbformat.CHART_COLS)
 
 
@@ -155,6 +165,36 @@ def _metrics(cfg, rows, log):
         if n:
             filled.update({m: key for m in names})
     return filled
+
+
+def _map_metrics(cfg, maps, log):
+    """マップの行 {hash: row} の MAP_METRICS の列を、保存したビューの値で置き換える（測っていないマップは元の値のまま）。"""
+    cols = {c: n for n, (c, _) in enumerate(dbformat.MAP_COLS)}
+    for i in sorted(set(MAP_METRICS.values())):
+        e = get(i)
+        key = f"{e.id}@{e.version}"
+        names = [m for m, v in MAP_METRICS.items() if v == i]
+        if not (Path(cfg.store) / key).exists():
+            print(f"{key}: not computed; {', '.join(names)} from the catalogue", file=log)
+            continue
+        hs, X = Store(e, cfg.store).load()
+        at = [e.names.index(m) for m in names]
+        n = 0
+        for h, x in zip(hs, X[:, at].astype(np.float64)):
+            if h not in maps:
+                continue
+            r = list(maps[h])
+            for m, v in zip(names, x):
+                r[cols[m]] = _length(v)
+            maps[h] = tuple(r)
+            n += 1
+        print(f"{key}: {', '.join(names)} measured for {n} of {len(maps)} maps, the rest from the catalogue", file=log)
+
+
+def _length(x):
+    """曲の長さ（秒）。0 以下と有限でないもの（壊れたファイル）は空。"""
+    v = _num(x)
+    return v if v is not None and np.isfinite(v) and v > 0 else None
 
 
 def chart_metric(store, name):
@@ -230,6 +270,7 @@ def release(cfg, view_ids, calibration=None, full=False, built_at=None, log=sys.
             if str(r["meta"].get("source", "")).startswith("listenbrainz:"):
                 r["meta"]["credits"] = list(artist_files.CREDITS)  # 今日のクレジットで
                 content["relations"][key] = r
+    content["filters"] = _declarations(content)
     if presets is None and prev is not None:
         presets = prev[0].get("presets")
     content["presets"] = _hands(presets, content) if presets is not None else None
@@ -271,16 +312,27 @@ def release(cfg, view_ids, calibration=None, full=False, built_at=None, log=sys.
 
 def _hands(presets, content):
     """中身と照らした手札: 推薦側が外すものは、ここでリリースを止める。"""
+    from ..common.filters import catalog
     from ..common.hands import check_hands
     hands = json.loads(Path(presets).read_text()) if isinstance(presets, (str, Path)) else presets
     if not isinstance(hands, list):
         raise GenerationError("the presets must be a JSON list of hands")
     views = {k: v["meta"].get("role") for part in ("views", "relations") for k, v in content[part].items()}
     genres = {g for v in content["views"].values() for g in v["meta"].get("genres", [])}
-    bad = check_hands(hands, views, genres)
+    bad = check_hands(hands, views, genres, catalog({"filters": content["filters"]}))
     if bad:
         raise GenerationError("hands this DB cannot serve: " + "; ".join(f"{k}: {why}" for k, why in bad.items()))
     return hands or None
+
+
+def _declarations(content):
+    """マニフェストの `filters`（契約2）: この OctantVector が知る db の項目を、中身の列から数えて。"""
+    from ..common.filters import declarations
+    tables = {}
+    for kind, cols, rows in (("maps", dbformat.MAP_COLS, [content["maps"][h] for h in sorted(content["maps"])]),
+                             ("charts", dbformat.CHART_COLS, [r for rs in content["charts"].values() for r in rs])):
+        tables[kind] = {c: [r[n] for r in rows] for n, (c, _) in enumerate(cols)}
+    return declarations(tables) or None
 
 
 def _num(x):

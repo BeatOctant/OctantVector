@@ -1,5 +1,7 @@
 """カタログと譜面のファイルで測る近所の質（個人のデータは使わない）: k-NN の対が、タグ、アーティスト、曲、譜面の作者、
 最大 NPS（譜面のファイルから測った値）、BPM でどれだけ一致するかを無作為の対と比べ、k-NN のグラフのハブの偏りも測る。
+最大 NPS の差（`max_nps_gap`）と BPM の差（`bpm_gap`）は対ごとの差の中央値: NPS が数千、BPM が 100 万に達するジョーク譜面
+があり、平均ではそれに引っ張られる。
 
 一部の曲にだけある弱さが平均に隠れないよう、同じ一致をクエリのグループごとにも出す: Upvote（カタログから。評価
 だけに使い、特徴にはしない）と、孤立の度合い（1 つの基準のビューでのクエリの k 近傍の平均の点）で分ける。孤立した
@@ -33,7 +35,8 @@ def pair_metrics(pairs, meta):
     return {"tag_jaccard": float(np.mean(jac)) if jac else float("nan"),
             "same_artist_pct": 100 * float(np.mean(art)), "same_song_pct": 100 * float(np.mean(song)),
             "same_mapper_pct": 100 * float(np.mean([p["mapper"] == q["mapper"] for p, q in zip(a, b)])),
-            "max_nps_gap": float(np.mean(nps)) if nps else float("nan"), "bpm_gap": float(np.mean([abs(p["bpm"] - q["bpm"]) for p, q in zip(a, b)]))}
+            "max_nps_gap": float(np.median(nps)) if nps else float("nan"),
+            "bpm_gap": float(np.median([abs(p["bpm"] - q["bpm"]) for p, q in zip(a, b)])) if a else float("nan")}
 
 
 def hubness(idx, n):

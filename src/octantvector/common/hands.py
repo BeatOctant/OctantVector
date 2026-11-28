@@ -2,6 +2,7 @@
 `views` は {ビューのキー: 役割}、`genres` は DB のジャンルの語。"""
 import numbers
 
+from .filters import catalog as filter_catalog, why_bad_value
 from .params import AIMS, DEFAULTS, why_invalid
 
 
@@ -69,8 +70,24 @@ def _params(value, views, genres):
     unknown = sorted(set(value) - set(DEFAULTS))
     if unknown:
         return f"unknown params {unknown}"
+    if "filters" in value:  # 絞り込みはつまみ `filters` に書く（契約1 の「手札が使えるとき」）
+        return "params.filters is not a knob: write the filters knob"
     # DB は手札を運ぶので、その値も要求と同じく確かめる（暴走する値が DB から来てはならない）
     return why_invalid(value)
+
+
+def _filters(value, listed):
+    """つまみ `filters`: {絞り込みの id: 値}。どの id も使える絞り込みの一覧（`listed`）にあり、値が合うこと。"""
+    if not isinstance(value, dict) or not value:
+        return "filters is not an object of filter values"
+    items = {f["id"]: f for f in listed}
+    for fid, v in value.items():
+        if fid not in items:
+            return f"the filter {fid!r} is not in the filter list"
+        why = why_bad_value(items[fid], v)
+        if why:
+            return why
+    return None
 
 
 def _hand_ids(value, views, genres):
@@ -94,12 +111,16 @@ def _hand_ids(value, views, genres):
 #   mixed             `hands` で名指した手札（同じ一覧のほかの手札の id。ミックスの手札は不可）から 1 つの一覧を
 #                     引く。各手札の枠の割合は、それまでの下見へのプレイヤーの反応で決まる（recommend の `mix` の
 #                     条件）。要求の起点、難易度、params はどの手札にも届き、要求が空けたところを手札のつまみが埋める
+# どの扱い方も、つまみ `filters`（絞り込みの値。要求の `handFilters` になり、利用者の設定に勝つ）を取れる。値は一覧と
+# 照らすので、ほかのつまみと違って why_not が確かめる
 HANDLINGS = {
     "near": {"weights": (_views, "weights"), "all": (_view_groups, "all"), "difficulty": (_difficulty, "difficulty"), "genre": (_genre, "genre"),
-             "genreFrom": (_genre_from, "genreFrom"), "params": (_params, "params")},
+             "genreFrom": (_genre_from, "genreFrom"), "params": (_params, "params"), "filters": (None, "handFilters")},
     "narrow_then_rank": {"narrow": (_views, "narrow"), "rank": (_views, "weights"),
-                         "difficulty": (_difficulty, "difficulty"), "params": (_params, "params")},
-    "mixed": {"hands": (_hand_ids, "mix"), "difficulty": (_difficulty, "difficulty"), "params": (_params, "params")},
+                         "difficulty": (_difficulty, "difficulty"), "params": (_params, "params"),
+                         "filters": (None, "handFilters")},
+    "mixed": {"hands": (_hand_ids, "mix"), "difficulty": (_difficulty, "difficulty"), "params": (_params, "params"),
+              "filters": (None, "handFilters")},
 }
 REQUIRED_KNOBS = {"narrow_then_rank": ("narrow", "rank"), "mixed": ("hands",)}
 EITHER_KNOBS = (("weights", "all"),)  # 手札が多くても 1 つしか持たないつまみ（条件の枠も 1 つ: presets._expand）
@@ -141,8 +162,9 @@ def inputs(hand, views, genres):
     return out, None
 
 
-def why_not(hand, views, genres):
-    """手札をこの DB で出せるなら None（`views`: {ビューのキー: 役割}、`genres`: 語）。出せなければその理由。"""
+def why_not(hand, views, genres, filters=None):
+    """手札をこの DB で出せるなら None（`views`: {ビューのキー: 役割}、`genres`: 語、`filters`: 使える絞り込みの一覧。
+    省けば player の項目だけ）。出せなければその理由。"""
     if not isinstance(hand, dict):
         return "not an object"
     if not isinstance(hand.get("id"), str) or not hand["id"]:
@@ -164,7 +186,10 @@ def why_not(hand, views, genres):
     for name, value in knobs.items():
         if name not in HANDLINGS[handling]:
             return f"knob {name!r} is unknown to {handling}"
-        why = HANDLINGS[handling][name][0](value, views, genres)
+        if name == "filters":
+            why = _filters(value, filters if filters is not None else filter_catalog({}))
+        else:
+            why = HANDLINGS[handling][name][0](value, views, genres)
         if why:
             return why
     if not isinstance(hand.get("inputs", []), list):
@@ -198,11 +223,11 @@ def why_not_mixing(hand, served, views, genres):
     return None
 
 
-def check_hands(hands, views, genres):
-    """外れる手札（と重なる id）ごとの {添字か id: 理由}。"""
+def check_hands(hands, views, genres, filters=None):
+    """外れる手札（と重なる id）ごとの {添字か id: 理由}。`filters` は why_not のとおり。"""
     out, seen, served = {}, set(), {}
     for n, hand in enumerate(hands):
-        why = why_not(hand, views, genres)
+        why = why_not(hand, views, genres, filters)
         key = hand.get("id") if isinstance(hand, dict) and isinstance(hand.get("id"), str) else n
         if why is None and key in seen:
             why = "the id is used by an earlier hand"

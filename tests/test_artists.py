@@ -7,7 +7,7 @@ import numpy as np
 
 from octantvector.common import dbformat
 from octantvector.generation import artists
-from octantvector.runtime import open_db, presets, read_info, recommend
+from octantvector.runtime import open_db, presets, read_info, read_presets, recommend
 from octantvector.runtime.db import apply_diff
 
 NO_MEASURED = (None,) * 4  # the measured columns after play_style (dbformat.CHART_COLS)
@@ -33,8 +33,8 @@ def content(n=30, members=None, pairs=None, song=()):
     tune = unit(rng.normal(size=8))
     for i in range(n):
         h = H(i)
-        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01")
-        c["charts"][h] = [("Standard", "Expert", 6, 16, None, None, "Standard", *NO_MEASURED)]
+        c["maps"][h] = ("artist", "mapper", 120.0, "2025-01-01", [])
+        c["charts"][h] = [("Standard", "Expert", 6, 16, None, None, "Standard", *NO_MEASURED, [])]
         music[h] = unit(tune + 0.01 * rng.normal(size=8)) if i in song else unit(rng.normal(size=8))
     c["views"] = {MUSIC: {"meta": {"role": "music", "rows": "maps", "dim": 8, "fingerprint": "f1"}, "vecs": music}}
     if members is not None:
@@ -81,6 +81,7 @@ def test_a_relation_view_is_written_read_and_listed(tmp_path):
     # read without opening: the same, less the rows, in the same order
     assert list(read_info(tmp_path / "db")["views"]) == list(info)
     assert read_info(tmp_path / "db")["views"][ART] == {k: v for k, v in info[ART].items() if k != "rows"}
+    assert read_presets(tmp_path / "db") == presets(db)
 
 
 def test_closeness_is_one_for_a_shared_artist_else_the_best_pair_either_way(tmp_path):
@@ -109,7 +110,8 @@ def test_the_artist_weight_lifts_nearby_artists_and_never_drops_maps_without_art
     assert ART in lifted["items"][0]["reason"]["views"] and not lifted["ignoredWeights"]
     assert set(maps_of(lifted)) == set(maps_of(plain))  # maps 20..29 have no artists and stay candidates
     # several references: the mean closeness of the liked maps
-    out = recommend(db, liked(0) + liked(7), {"count": 5, "weights": {"music_x": 1, "listenbrainz_artists": 2}})
+    out = recommend(db, liked(0) + liked(7), {"count": 5, "weights": {"music_x": 1, "listenbrainz_artists": 2}},
+                    {"filters": {"player.known": "exclude"}})
     assert maps_of(out)[0] == 5
 
 

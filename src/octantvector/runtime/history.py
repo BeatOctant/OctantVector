@@ -15,7 +15,7 @@
 譜面のこともある）。移したものはすべて報告する。DB が知らないマップの出来事は入れずに数える。
 """
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, datetime, timezone
 
 from ..common import charts as chartids
 from . import likes
@@ -40,26 +40,45 @@ class History:
     unknown: int = 0                              # DB にないマップの出来事
 
     def liked(self):
+        """好意のマップ（法 4.1）。"""
         return {h for h, s in self.counts.items() if likes.classify(s) == "liked"}
 
-    def known(self):
-        """プレイヤーがもう関わったマップ（遊んだ、お気に入りにした、投票した、削除した）。"""
-        return {h for h, s in self.counts.items() if any(s.values())}
-
     def goals(self):
-        """目標（まだクリアしていないマップのお気に入りか Upvote、法 4.1）。ただし、プレイヤーが削除したマップは、ほかの
-        既知のマップと同じく外したまま。推測: 法 4.1 は削除したマップを出にくくするとだけ書き、どれだけかは書いていない。"""
-        return {h for h, s in self.counts.items() if likes.classify(s) == "goal" and not s["deleted"]}
+        """目標（法 4.1）: まだクリアしていないマップのお気に入りか Upvote。"""
+        return {h for h, s in self.counts.items() if likes.classify(s) == "goal"}
 
-    def revisit(self, days, today):
-        """「久しぶり」の候補: 好意のマップ（法 4.1）のうち、最後のプレイ（途中終了も数える）の日が `today`（UTC の日付）の
-        `days` 日前か、それより前のもの。プレイの記録がない好意のマップ（OctantPath を入れる前のプレイだけ）は前に遊んだ
-        ものとして入れる。削除したマップは入れない。"""
+    def known(self):
+        """遊んだマップ（絞り込み player.known）: プレイ、お気に入り、投票、導入前の記録のどれかがあるマップのうち、目標で
+        ないもの。投票だけで遊んだ記録のないマップ（導入前に投票したか、履歴が消えたもの）も入る。削除だけのマップは
+        入らない。"""
+        return {h for h, s in self.counts.items() if _marked(s)} - self.goals()
+
+    def deleted(self):
+        """プレイヤーが削除したマップ（user_delete の出来事がある）。"""
+        return {h for h, s in self.counts.items() if s["deleted"]}
+
+    def downvoted(self):
+        """最後の投票が Downvote のマップ（遊んだかどうかによらない）。"""
+        return {h for h, s in self.counts.items() if s["downvote"]}
+
+    def days_since_played(self, today):
+        """{hash: 最後に遊んでから `today`（UTC の日付）までの日数}（絞り込み player.daysSincePlayed）。途中終了も数える。
+        遊んだ記録（play）がなく、ほかの印（お気に入り、投票、導入前の記録）だけがあるマップは、いつ遊んだか分からない
+        ので無限大。何の印もないマップは入らない。"""
         last = {}
         for pl in self.plays:
             last[pl.hash] = max(last.get(pl.hash, ""), pl.at[:10])
-        cutoff = (today - timedelta(days=days)).isoformat()
-        return {h for h in self.liked() if not self.counts[h]["deleted"] and last.get(h, "") <= cutoff}
+        out = {}
+        for h, s in self.counts.items():
+            if h in last:
+                out[h] = float((today - date.fromisoformat(last[h])).days)
+            elif _marked(s):
+                out[h] = float("inf")
+        return out
+
+
+def _marked(s):
+    return bool(s["play"] or s["favorite"] or s["upvote"] or s["downvote"] or s["pd_playcount"])
 
 
 def _plain(e):
@@ -76,10 +95,21 @@ def _current(db, h, replaced, seen):
     return cur
 
 
+def utc(at):
+    """`at` (text) as a time to order and compare by. It may carry fractions and any of Z, z, +00:00 (contract 3), so
+    the text does not order it; one that does not read is the earliest."""
+    at = str(at or "")
+    try:
+        t = datetime.fromisoformat(at[:-1] + "+00:00" if at[-1:] in ("Z", "z") else at)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
 def parse(db, events):
     hist, seen = History(), set()
     votes, first_clear = {}, {}
-    for e in sorted(events or (), key=lambda e: str(e.get("at", ""))):
+    for e in sorted(events or (), key=lambda e: utc(e.get("at"))):
         t, h = e.get("type"), e.get("hash")
         if not h or t not in ("upvote", "downvote", "like", "like_removed", "play", "user_delete", "recommendation", "imported_play"):
             continue
@@ -90,7 +120,8 @@ def parse(db, events):
             hist.unknown += 1
             continue
         s = hist.counts.setdefault(cur, {"favorite": 0, "upvote": 0, "play": 0, "finished": 0, "failed": 0,
-                                         "quit": 0, "deleted": 0, "pd_playcount": 0, "returned": 0})
+                                         "quit": 0, "deleted": 0, "pd_playcount": 0, "returned": 0,
+                                         "downvote": 0})
         if t in ("upvote", "downvote"):
             votes[cur] = t  # 最後の投票が勝つ（votedSongs.json も上書きする）
         elif t == "like":
@@ -119,4 +150,5 @@ def parse(db, events):
             hist.plays.append(Play(cur, key if key in db.chart_pos else None, res, str(e.get("at", "")), _plain(e)))
     for h, v in votes.items():
         hist.counts[h]["upvote"] = int(v == "upvote")
+        hist.counts[h]["downvote"] = int(v == "downvote")
     return hist

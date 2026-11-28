@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from ..common import charts as chartids
+from ..common.filters import check_declarations, db_items
 from ..common.dbformat import (ROW_KINDS, VIEW_KINDS, FormatError, chart_keys, listed, read_charts, read_hashes,
                                read_manifest, read_relation, read_superseded, read_view, view_kind)
 from ..common.dbformat import VersionError, apply_diff  # noqa: F401  （API の一部）
@@ -144,6 +145,7 @@ class DB:
         self.chart_metrics = chart_metrics or {}  # charts.parquet の数の列を float の配列で（空なら NaN）
         self._chart_maps = self._chart_map_array = self._hash_array = self._style_array = None
         self._row_pos, self._styles = {}, {}
+        self.filter_values = {}  # {db の項目の id: その表の行ごとの値}（open_db が読む。common/filters.py）
 
     @property
     def version(self):
@@ -251,7 +253,7 @@ def _credits(view):
     return [x for x in c if isinstance(x, str)] if isinstance(c, list) else []
 
 
-TEXT_COLS = ("hash", "characteristic", "difficulty", "play_style")
+TEXT_COLS = ("hash", "characteristic", "difficulty", "play_style", "mods")
 
 
 def _numbers(values):
@@ -281,21 +283,76 @@ def open_db(path):
         views[key] = (_vectors(x, v), rows)
     metrics = {c: np.array([np.nan if v is None else v for v in ch[c]], np.float64)
                for c in ch if c not in TEXT_COLS and _numbers(ch[c])}
-    return DB(path, manifest, hashes, keys, list(ch["play_style"]), superseded, views, skipped, metrics, relations)
+    db = DB(path, manifest, hashes, keys, list(ch["play_style"]), superseded, views, skipped, metrics, relations)
+    db.filter_values = _filter_columns(path, manifest)
+    return db
+
+
+def _filter_columns(path, manifest):
+    """マニフェストの `filters` が出す、この OctantVector の知る db の項目の列: {id: その表の行ごとの値の list}。DB を
+    作るときに確かめてあるが、開くときも列の定義だけで（行の値は確かめずに）確かめ直し、列がないか型が合わなければ
+    DBError（ビューの dim と dtype と同じ扱い。契約2 の互換性のルール）。知らない id は飛ばす。"""
+    import pyarrow.parquet as pq
+    declared = manifest.get("filters")
+    if declared is None:
+        return {}
+    items = db_items()
+    known = {k: v for k, v in declared.items() if k in items} if isinstance(declared, dict) else declared
+    tables = {items[k].rows for k in known} if isinstance(known, dict) else set()
+    columns = {t: {f.name: str(f.type) for f in pq.read_schema(listed(path, manifest, f"{t}.parquet"))} for t in tables}
+    bad = check_declarations(known, columns)
+    if bad:
+        raise DBError(f"{path}: the manifest filters do not match the tables: "
+                      + "; ".join(f"{k}: {why}" for k, why in bad.items()))
+    out = {}
+    for fid in known:
+        f = items[fid]
+        out[fid] = pq.read_table(listed(path, manifest, f"{f.rows}.parquet"), columns=[f.column]).column(f.column).to_pylist()
+    return out
+
+
+class Unopened:
+    """マニフェストだけから見た、開いていない DB（read_info、read_presets）: 開けば読むビュー（ベクトルのビュー、続いて
+    関係のビュー）、その役割とジャンルの語を、開いた DB（DB）と同じ名前で持つ。ベクトルも行も持たない。"""
+
+    def __init__(self, path, manifest):
+        self.path, self.manifest = path, manifest
+        views = manifest.get("views", {})
+        self.read = [k for kind in VIEW_KINDS for k, v in views.items() if _reads(v) and view_kind(v) == kind]
+        self.skipped = [k for k in views if k not in self.read]
+
+    @property
+    def version(self):
+        return self.manifest["dbVersion"]
+
+    def roles(self):
+        return {k: self.manifest["views"][k].get("role") for k in self.read}
+
+    def genres(self):
+        out = {}
+        for k in self.read:
+            v = self.manifest["views"][k]
+            if view_kind(v) == "vector" and v.get("role") == "genre":
+                for word in v.get("genres", []):
+                    out.setdefault(word, k)
+        return out
+
+
+def unopened(path, use):
+    """path にある全量の DB のマニフェストだけを読み（ほかのファイルは読みも確かめもしない。open_db がすべて確かめる）、
+    use(Unopened) を返す。読める全量の DB のマニフェストがなければ DBError、schemaVersion がこの OctantVector の
+    読めないものなら VersionError。"""
+    m = read_manifest(path, "full", check_files=False)
+    try:
+        return use(Unopened(Path(path), m))
+    except (KeyError, TypeError, ValueError, AttributeError) as ex:
+        raise FormatError(f"{path}: the manifest is not one of a full DB ({type(ex).__name__}: {ex})") from None
 
 
 def read_info(path):
     """path にある全量の DB について、マニフェストだけから DB.info() と同じことを言う: 各ビューは "rows" を除く（ビューを
-    読んだときに数える）。ほかのファイルは読みも確かめもしない（open_db がすべて確かめる）ので速く、開いていない DB を
-    自分の言うとおりに見せる。読める全量の DB のマニフェストがなければ DBError、schemaVersion がこの OctantVector の
-    読めないものなら VersionError。"""
-    m = read_manifest(path, "full", check_files=False)
-    try:
-        views = m.get("views", {})
-        read = [k for kind in VIEW_KINDS for k, v in views.items() if _reads(v) and view_kind(v) == kind]
-        return _info(m, read, [k for k in views if k not in read])
-    except (KeyError, TypeError, ValueError, AttributeError) as ex:
-        raise FormatError(f"{path}: the manifest is not one of a full DB ({type(ex).__name__}: {ex})") from None
+    読んだときに数える）。速く、開いていない DB を自分の言うとおりに見せる。エラーは unopened のとおり。"""
+    return unopened(path, lambda db: _info(db.manifest, db.read, db.skipped))
 
 
 def _current(db, h):
@@ -336,6 +393,7 @@ def search(db, query, view, k=10):
     if q is None:
         return out
     s = x @ x[q]
+    s[~np.isfinite(s)] = -np.inf  # 有限でない近さ（DB のベクトルに NaN や inf がある）は並べない。DB の値は変えない
     if allowed is not None:
         s[~allowed] = -np.inf
     s[q] = -np.inf

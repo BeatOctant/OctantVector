@@ -133,6 +133,8 @@ def compute(input, store, views, params=None, pool="distribution", models_dir=No
         "views": {id@version: {"ok"|"error"|"skip"|"deferred": n}}}。"""
     ids = _ids(views)
     ids += [i for i in dbrelease.metric_views() if i not in ids]  # リリースはこれで譜面の指標を埋める
+    if any(get(i).kind == "audio" for i in ids):  # 曲を読むなら、曲の長さも測る
+        ids += [i for i in sorted(set(dbrelease.MAP_METRICS.values())) if i not in ids]
     with config.given(_values(input, store, params, models_dir)):
         before = _results(store)
         no_room = embed.run(config.load(), ids, pool=pool, log=log or io.StringIO())

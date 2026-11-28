@@ -149,6 +149,56 @@ def total_memory():
     return _meminfo("MemTotal")
 
 
+def song_seconds(data: bytes) -> float:
+    """曲の長さ（秒）: ffmpeg でデコードしたサンプルの数 / サンプルレート（ffprobe がヘッダーから読む長さではない）。
+    サンプルは受け取ったそばから数えて捨てるので、どれほど長い曲でも測れ、メモリにためない（decode_audio の max_s の
+    上限はない）。ヘッダーの長さより短くしか読めない曲（途中で切れた曲）も、読めた長さを返す: 鳴るのはそこまでで
+    （2026-11-20、ArcViewer でも 4b93a はヘッダーの 97484 秒ではなく 92 秒で終わった）、それが事実の長さ。ffmpeg が
+    読めない曲は ValueError、外から止められたら DecoderStopped（後の実行へ）、自分で落ちたら ValueError。"""
+    import subprocess
+    import tempfile
+    ffmpeg, ffprobe = need_ffmpeg()
+    with tempfile.TemporaryFile() as t, tempfile.TemporaryFile() as err:
+        t.write(data); t.flush()
+        src = f"/dev/fd/{t.fileno()}"
+        try:
+            probe = subprocess.run([ffprobe, "-v", "warning", "-select_streams", "a:0", "-show_entries",
+                                    "stream=sample_rate", "-of", "json", src],
+                                   capture_output=True, text=True, errors="replace", pass_fds=(t.fileno(),))
+        except OSError as ex:
+            raise DecoderStopped(f"ffprobe could not be started: {ex}") from ex
+        if probe.returncode < 0:
+            raise _stopped("ffprobe", probe.returncode)
+        try:
+            stream = json.loads(probe.stdout)["streams"][0]
+            sr = int(stream["sample_rate"])
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise ValueError(f"ffprobe finds no audio in the song: {probe.stderr.strip()[-200:]}") from None
+        if sr <= 0:
+            raise ValueError(f"ffprobe finds no audio in the song ({sr} Hz)")
+        try:  # モノラル（1 サンプル 4 バイト）で、曲のレートのまま
+            p = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-i", src, "-map", "0:a:0", "-ac", "1",
+                                  "-ar", str(sr), "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"],
+                                 stdout=subprocess.PIPE, stderr=err, pass_fds=(t.fileno(),))
+        except OSError as ex:
+            raise DecoderStopped(f"ffmpeg could not be started: {ex}") from ex
+        n = 0
+        try:
+            while block := p.stdout.read(BLOCK_FRAMES * 4):
+                n += len(block)
+        finally:
+            p.stdout.close()
+            code = p.wait()
+        err.seek(0)
+        msg = err.read().decode(errors="replace").strip()
+        if code < 0:
+            raise _stopped("ffmpeg", code)
+        frames = n // 4
+        if code != 0 or frames == 0:
+            raise ValueError(f"ffmpeg cannot decode the song: {msg[-200:] or 'no samples'}")
+    return frames / sr
+
+
 def decode_audio(data: bytes, max_s: float = MAX_SONG_S):
     """-> (モノラルの float32 のサンプル, サンプルレート)。曲は ffmpeg で読む（拡張子が .egg でも、中身は Ogg Vorbis、
     動画の入った Ogg、MP4（AAC）、MP3、WAV などがある）。サンプルレートは曲のまま、モノラルはチャンネルの平均

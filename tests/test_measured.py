@@ -1,5 +1,5 @@
 """The measured chart columns (generation/encoders/chart_timing.py) and the robust ruler of the skill (runtime/skill.py,
-OctantSpecs open.md F11)."""
+OctantSpecs decisions.md, 2026-11-05)."""
 import io
 
 import numpy as np
@@ -256,3 +256,18 @@ def test_the_difficulty_fit_keeps_difficulties_without_a_measured_nps():
     assert "1 of 3 Standard difficulties" in log.getvalue() and "1 of 2 finished plays" in log.getvalue()
     with pytest.raises(GenerationError):  # no measured play: no band to fit to
         _difficulty_points(("chart_timing@2", {}), recs, [a, b, c], plays, md, io.StringIO())
+
+
+def test_the_max_nps_gap_of_neighbours_is_a_median_so_a_joke_map_does_not_carry_it():
+    from octantvector.eval.neighbours import pair_metrics
+    m = lambda nps: {"tags": [], "artist": "a", "song": "s", "mapper": "m", "bpm": 120, "maxnps": nps}
+    meta = {"a": m(5.0), "b": m(6.0), "c": m(7.0), "d": m(60000.0), "e": m(None)}
+    got = pair_metrics([("a", "b"), ("a", "c"), ("a", "d"), ("a", "e")], meta)
+    assert got["max_nps_gap"] == 2.0  # gaps 1, 2 and 59995; the pair without a measured NPS is left out
+
+
+def test_the_bpm_gap_of_neighbours_is_a_median_too():
+    from octantvector.eval.neighbours import pair_metrics
+    m = lambda bpm: {"tags": [], "artist": "a", "song": "s", "mapper": "m", "bpm": bpm, "maxnps": None}
+    meta = {"a": m(120), "b": m(130), "c": m(150), "d": m(1000000)}
+    assert pair_metrics([("a", "b"), ("a", "c"), ("a", "d")], meta)["bpm_gap"] == 30

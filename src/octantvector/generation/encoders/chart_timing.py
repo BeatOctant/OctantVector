@@ -2,8 +2,8 @@
 （dbrelease.METRICS）、ビューとして DB に入れるものではない。
 
 BeatSaver のカタログの njs は譜面に書かれたまま: NJS 0 以下は、ゲームが遊ぶときに難易度の既定値へ置き換える。
-カタログの nps は BeatSaver の式で、BPM の区間のファイルの外の拍を 0 秒とするので負になる譜面がある（2026-11-07、
-OctantSpecs open.md F16）。DB の nps はここで測った値で、カタログの値は使わない。ここでは
+カタログの nps は BeatSaver の式で、BPM の区間のファイルの外の拍を 0 秒とするので負になる譜面がある（OctantSpecs
+decisions.md の 2026-11-07）。DB の nps はここで測った値で、カタログの値は使わない。ここでは
 譜面を swing/chart.py で読み（BPM の変化をたどり、偽のノーツを外す）、ゲームが遊ぶときの値を測る:
   njs_play    遊ぶときの NJS: 書かれた NJS、0 以下なら難易度の既定値（DEFAULT_NJS）
   jd          ジャンプ距離（m）: ノーツが現れてから打つ位置までの距離の 2 倍

@@ -6,9 +6,8 @@ params のスキーマの `x-defaultIn`）を使う。「仮」と書いたも�
 
 DEFAULTS = {
     "minViewWeight": 0.5,          # 候補がベクトルを持つべきビューの重みの割合（OctantSpecs 法 3.1）
-    "includeKnown": False,         # 仮: プレイヤーがもう遊んだ、お気に入りにした、投票したマップも推薦する
-    "revisitDays": 0,              # 0 より大きければ、好意のマップのうち最後のプレイがこの日数より前のものだけを出す
-                                   # （「久しぶり」。2026-11-03）。0: 使わない
+    "filters": {},                 # 絞り込み（common/filters.py）: {id: 値}。省いた id は絞らない。値の形は一覧に照らして
+                                   # recommend が確かめ、合わない値は止めずに無視する（ignoredFilters）
     "recentPlays": 200,            # 仮: ジャンルの入口で「最近」と数えるプレイの数
     "genreTopShare": 0.1,          # 仮: ジャンルの絞り込みで残す、語に一番近いマップの割合
     "narrowTopMaps": 300,          # 仮: `weights` で並べる前に `narrow` で残すマップ数
@@ -37,9 +36,8 @@ DEFAULTS = {
     "penaltyWeight": 1.0,          # 目標からの距離の罰の重み（`beta`）
     "challengeClearChance": 0.5,   # 挑戦の狙いが目指すクリアの見込み
     "warmupScale": 0.5,            # ウォームアップの目標 = これ x 普通の目標
-    # 足切り（ceiling）: 狙いとは別に、プレイヤーが入れる上限
-    "ceiling": False,              # ceilingFeatures のどれかでプレイヤーの上限を超える譜面と、floorFeatures の
-                                   # どれかで下限を下回る譜面を外す
+    # 実力の範囲（絞り込み player.outOfRange）: ceilingFeatures のどれかでプレイヤーの上限を超える譜面と、
+    # floorFeatures のどれかで下限を下回る譜面
     "ceilingFeatures": ["pass"],   # 仮: 上限を決める譜面の指標（1 人の失敗を一番よく当てたのは Pass。Movement は
                                    # ほとんど足さず、同時に画面にあるノーツ（nps x ジャンプの時間）は、何も外さない
                                    # ほど高くしない限り遊びたい譜面を外した）。DB にない指標は使わない
@@ -59,7 +57,6 @@ AIMS = ("normal", "challenge", "warmup")
 # 小数を許さない。300.0 は通る。
 BOUNDS = {
     "minViewWeight": (0, 1, False),
-    "revisitDays": (0, 3650, True),
     "recentPlays": (0, 10**6, True),
     "genreTopShare": (0, 1, False),
     "narrowTopMaps": (1, 10**7, True),
@@ -105,9 +102,9 @@ def why_invalid(params):
     for key, value in (params or {}).items():
         if key not in DEFAULTS:
             continue
-        if key in ("includeKnown", "ceiling"):
-            if not isinstance(value, bool):
-                return f"{key} must be true or false"
+        if key == "filters":
+            if not isinstance(value, dict):
+                return "filters must be an object"
         elif key in ("ceilingFeatures", "floorFeatures"):
             if not isinstance(value, list) or not all(isinstance(f, str) for f in value):
                 return f"{key} must be a list of chart metric names"
