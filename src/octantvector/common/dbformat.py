@@ -4,8 +4,9 @@
 
 ファイルによらない DB の中身:
   maps        {hash: (artist, mapper, duration_s, published_at, mapper_ids)}
-  charts      {hash: [(characteristic, difficulty, nps, njs, pass, tech, play_style, njs_play, jd, reaction_s, nps_peak, mods), ...]}。
-              カタログの順。mods は譜面が使う mod の名前の list（MODS の順）
+  charts      {hash: [(characteristic, difficulty, nps, njs, pass, tech, play_style, njs_play, jd, reaction_s, nps_peak, mods,
+              ranked), ...]}。カタログの順。mods は譜面が使う mod の名前の list（MODS の順）、ranked は譜面をランクにしている
+              リーダーボードの名前の list（RANKED の順）
   superseded  {旧い版の hash: 同じマップの現行版の hash}
   views       {"id@version": {"meta": {...}, "vecs": {key: vector}}}。キーは "maps" の行のビューなら版の hash、
               "charts" の行のビューなら譜面のキー（charts.py）。ベクトルは meta の "dtype" の型: float16 か、次元ごとに
@@ -61,13 +62,17 @@ MAP_COLS = (("artist", "string"), ("mapper", "string"), ("duration_s", "float64"
 CHART_COLS = (("characteristic", "string"), ("difficulty", "string"), ("nps", "float64"),
               ("njs", "float64"), ("pass", "float64"), ("tech", "float64"), ("play_style", "string"),
               ("njs_play", "float64"), ("jd", "float64"), ("reaction_s", "float64"),
-              ("nps_peak", "float64"), ("mods", "list<string>"))
+              ("nps_peak", "float64"), ("mods", "list<string>"), ("ranked", "list<string>"))
 # 譜面が使う mod（charts.parquet の mods。BeatSaver のカタログの難易度ごとの印 -> 名前）。Cinema は動画を流すだけで譜面の
 # 作りによらないので入れない
 # charts.parquet の列のうち、絞り込み（マニフェストの filters の宣言）でだけ読むもの。推薦側（read_charts）はなくても
 # DB を開き、その絞り込みを一覧に出さないだけ（宣言のない項目は出さない: 契約2 の互換性のルール）
-FILTER_ONLY_COLS = ("mods",)
+FILTER_ONLY_COLS = ("mods", "ranked")
 MODS = (("chroma", "Chroma"), ("ne", "Noodle Extensions"), ("me", "Mapping Extensions"), ("vivify", "Vivify"))
+# 譜面をランクにしているリーダーボード（charts.parquet の ranked）: (BeatSaver のマップの印, 難易度ごとの星, 名前)。マップが
+# ランクで、その難易度に星があるときだけ。ランクのマップにもランクでない難易度（星がない）があり、qualified はマップの印が
+# 別なので入れない
+RANKED = (("ranked", "stars", "ScoreSaber"), ("blRanked", "blStars", "BeatLeader"))
 ROW_KINDS = ("maps", "charts")  # ビューの行が指せる表
 FIELDS = ("schemaVersion", "kind", "dbVersion", "builtAt", "baseDbVersion", "diffsSinceFull", "calibrationId",
           "calibrationFile", "counts", "views", "removedViews", "chartMetrics", "presets", "filters", "notice", "files")  # 知っているもの

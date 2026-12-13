@@ -41,7 +41,7 @@
 """
 # 推薦 API の版（OctantSpecs contracts/engine-runtime.md、版の付け方）。パッケージの版とは別なので、API を
 # 保つ実装の変更ではそのまま
-API_VERSION = "2.1"
+API_VERSION = "3.0"
 
 from .db import DB, DBError, VersionError, apply_diff, open_db, read_info, search  # noqa: F401
 from .recommend import RequestError, SeedNotEmbeddedError, SeedNotInDBError, describe, recommend  # noqa: F401

@@ -14,9 +14,10 @@ def H(i):
 OLD = "f" * 40  # an earlier version of map 0
 
 
-def row(characteristic, difficulty, nps, njs_play=None, mods=()):
-    # (characteristic, difficulty, nps, njs, pass, tech, play_style, njs_play, jd, reaction_s, nps_peak, mods)
-    return (characteristic, difficulty, nps, 16.0, None, None, characteristic, njs_play, 18.5, 0.6, 7.25, list(mods))
+def row(characteristic, difficulty, nps, njs_play=None, mods=(), ranked=()):
+    # (characteristic, difficulty, nps, njs, pass, tech, play_style, njs_play, jd, reaction_s, nps_peak, mods, ranked)
+    return (characteristic, difficulty, nps, 16.0, None, None, characteristic, njs_play, 18.5, 0.6, 7.25, list(mods),
+            list(ranked))
 
 
 def write(tmp_path, filters, name="db"):
@@ -24,10 +25,11 @@ def write(tmp_path, filters, name="db"):
     c["calibration"] = {"id": "cal1"}
     c["superseded"] = {OLD: H(0)}
     c["maps"][H(0)] = ("artist", "mapper", 120.0, "2025-01-01", ["beatsaver:1"])
-    c["charts"][H(0)] = [row("Standard", "Hard", 3.5), row("Standard", "Expert", 5.0, 17.0, ["Chroma"]),
+    c["charts"][H(0)] = [row("Standard", "Hard", 3.5),
+                         row("Standard", "Expert", 5.0, 17.0, ["Chroma"], ["ScoreSaber", "BeatLeader"]),
                          row("OneSaber", "Expert", None)]  # no colour notes: no nps
     c["maps"][H(1)] = ("artist", "mapper", 200.0, "2025-01-01", ["beatsaver:1", "beatsaver:2"])
-    c["charts"][H(1)] = [row("Standard", "Expert", 6.0)]
+    c["charts"][H(1)] = [row("Standard", "Expert", 6.0, ranked=["BeatLeader"])]
     c["maps"][H(2)] = ("artist", "mapper", 60.0, "2025-01-01", [])
     c["charts"][H(2)] = [row("Standard", "Expert", 4.0, mods=["Chroma", "Vivify"])]
     if filters is not None:
@@ -70,7 +72,7 @@ def test_charts_leaves_out_what_the_db_does_not_offer(tmp_path):
 def test_the_mapper_filter_lists_no_choices(db):
     item = next(f for f in catalog(db.manifest) if f["id"] == "db.mapper")
     assert item == {"id": "db.mapper", "source": "db", "type": "values", "label": {"en": "Mapper", "ja": "作者"},
-                    "rows": "maps"}
+                    "ops": ["any", "all", "none"], "rows": "maps"}
 
 
 def test_count_counts_the_maps_and_charts_the_db_filters_keep(db):
@@ -79,18 +81,32 @@ def test_count_counts_the_maps_and_charts_the_db_filters_keep(db):
         assert out["dbVersion"] == "2026.11.27" and out["ignoredFilters"] == []
         return out["maps"], out["charts"]
     assert counted({}) == counted(None) == (3, 5)
-    assert counted({"db.mapper": {"only": ["beatsaver:1"]}}) == (2, 4)  # either of a map's accounts matches
-    assert counted({"db.mapper": {"only": ["beatsaver:2"]}}) == (1, 1)
-    assert counted({"db.mapper": {"exclude": ["beatsaver:1"]}}) == (1, 1)
-    assert counted({"db.mapper": {"only": ["beatsaver:9"]}}) == (0, 0)
-    assert counted({"db.mapper": {"only": ["beatsaver:1"]}, "db.mods": {"only": ["Chroma"]}}) == (1, 1)
+    assert counted({"db.mapper": {"any": ["beatsaver:1"]}}) == (2, 4)  # either of a map's accounts matches
+    assert counted({"db.mapper": {"any": ["beatsaver:2"]}}) == (1, 1)
+    assert counted({"db.mapper": {"all": ["beatsaver:1", "beatsaver:2"]}}) == (1, 1)  # the map both made
+    assert counted({"db.mapper": {"none": ["beatsaver:1"]}}) == (1, 1)
+    assert counted({"db.mapper": {"any": ["beatsaver:9"]}}) == (0, 0)
+    assert counted({"db.mapper": {"any": ["beatsaver:1"]}, "db.mods": {"any": ["Chroma"]}}) == (1, 1)
     assert counted({"db.length": {"max": 120}}) == (2, 4)
 
 
+def test_count_keeps_the_charts_ranked_on_either_or_both_leaderboards(tmp_path):
+    db = write(tmp_path, {**DECLARED, "db.ranked": {"choices": ["ScoreSaber", "BeatLeader"]}})
+    item = next(f for f in catalog(db.manifest) if f["id"] == "db.ranked")
+    assert item["choices"] == ["ScoreSaber", "BeatLeader"] and item["rows"] == "charts"
+    counted = lambda filters: (count(db, filters)["maps"], count(db, filters)["charts"])  # noqa: E731
+    assert counted({"db.ranked": {"any": ["ScoreSaber"]}}) == (1, 1)
+    assert counted({"db.ranked": {"any": ["ScoreSaber", "BeatLeader"]}}) == (2, 2)  # ranked on either
+    assert counted({"db.ranked": {"all": ["ScoreSaber", "BeatLeader"]}}) == (1, 1)  # ranked on both
+    assert counted({"db.ranked": {"none": ["ScoreSaber", "BeatLeader"]}}) == (2, 3)  # the unranked charts
+    undeclared = write(tmp_path, DECLARED, "bare")
+    assert count(undeclared, {"db.ranked": {"any": ["ScoreSaber"]}})["ignoredFilters"] == ["db.ranked"]
+
+
 def test_count_ignores_the_player_filters_and_the_values_it_cannot_use(db):
-    out = count(db, {"player.known": "exclude", "db.mapper": "beatsaver:1", "db.mods": {"sameAsSeed": True},
-                     "db.future": {"only": ["x"]}, "db.length": {"max": 120}})
+    out = count(db, {"player.known": "exclude", "db.mapper": "beatsaver:1", "db.mods": {"all": "seed"},
+                     "db.future": {"any": ["x"]}, "db.length": {"max": 120}})
     assert out["ignoredFilters"] == ["db.future", "db.mapper", "db.mods", "player.known"]
     assert (out["maps"], out["charts"]) == (2, 4)  # the rest is used
     undeclared = write(db.path.parent, {"db.length": DECLARED["db.length"]}, "bare")
-    assert count(undeclared, {"db.mapper": {"only": ["beatsaver:1"]}})["ignoredFilters"] == ["db.mapper"]
+    assert count(undeclared, {"db.mapper": {"any": ["beatsaver:1"]}})["ignoredFilters"] == ["db.mapper"]

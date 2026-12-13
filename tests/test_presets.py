@@ -297,11 +297,11 @@ def test_all_is_a_near_knob_of_two_or_more_view_groups_and_stands_in_for_weights
 
 
 def test_the_list_carries_the_filters_and_a_hand_with_a_bad_filters_knob_is_left_out(db):
-    """Contract 1 (Filters): the player filters, then the db filters the manifest offers; a hand's filters knob must
+    """Contract 1 (Filters): the player filters, the game filters, then the db filters the manifest offers; a hand's filters knob must
     name listed filters with values that fit, and params.filters is no knob (2026-11-14)."""
     listing = presets(db)
     assert [f["id"] for f in listing["filters"]][:3] == ["player.known", "player.goal", "player.liked"]
-    assert all(f["source"] == "player" for f in listing["filters"])
+    assert [f["source"] for f in listing["filters"]] == ["player"] * 7 + ["game"]
     days = next(f for f in listing["filters"] if f["id"] == "player.daysSincePlayed")
     assert days["type"] == "range" and days["unit"] == "days" and "default" not in days
     db.manifest["presets"] = HANDS + [

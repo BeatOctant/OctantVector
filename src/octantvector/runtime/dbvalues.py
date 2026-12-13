@@ -9,7 +9,7 @@ import math
 import numpy as np
 
 from ..common import charts as chartids
-from ..common.filters import DB as DB_SOURCE, catalog, merge
+from ..common.filters import DB as DB_SOURCE, catalog, merge, uses_seed
 from .filters import population
 
 # 譜面ごとに返す数の列: (charts.parquet の列, 戻り値の名前)。DB にない列の項目は省く
@@ -71,10 +71,10 @@ def charts(db, hashes):
 
 def count(db, filters):
     """契約1 の count。`filters` は params.filters と同じ形で、その DB の db の絞り込みだけを使う。player の id、一覧に
-    ない id、形の合わない値、起点がないので働かない sameAsSeed は止めずに ignoredFilters に入れる。"""
+    ない id、形の合わない値、起点がないので働かない "seed" の値は止めずに ignoredFilters に入れる。"""
     listed = [f for f in catalog(db.manifest) if f["source"] == DB_SOURCE]
     used, ignored, _ = merge(listed, filters, None)
-    unseeded = [k for k, v in used.items() if isinstance(v, dict) and "sameAsSeed" in v]
+    unseeded = [k for k, v in used.items() if uses_seed(v)]
     for k in unseeded:
         del used[k]
     keep, _ = population(db, None, used, None, None)

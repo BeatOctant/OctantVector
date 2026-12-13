@@ -584,8 +584,9 @@ def test_a_chart_row_follows_the_column_names():
     assert len(row) == len(dbformat.CHART_COLS)
     assert row["characteristic"] == "Standard" and row["difficulty"] == "Expert" and row["njs"] == 18
     assert row["play_style"] == charts.play_style("Standard")
-    assert row["mods"] == []
-    assert all(row[c] is None for c in row if c not in ("characteristic", "difficulty", "njs", "play_style", "mods"))
+    assert row["mods"] == [] and row["ranked"] == []
+    assert all(row[c] is None for c in row
+               if c not in ("characteristic", "difficulty", "njs", "play_style", "mods", "ranked"))
 
 
 def test_a_chart_without_colour_notes_does_not_change_in_every_diff(world, cfg, monkeypatch):
@@ -605,20 +606,26 @@ def test_a_chart_without_colour_notes_does_not_change_in_every_diff(world, cfg, 
 
 def test_the_mods_of_each_chart_and_the_filters_go_into_the_db_and_ride_a_diff(world, cfg, tmp_path):
     """charts.parquet `mods` holds the catalogue's flags per difficulty (a missing flag is not used; Cinema is left
-    out), and the manifest declares every db filter this OctantVector writes, counted from the rows (contract 2)."""
+    out), `ranked` the leaderboards that rank the difficulty, and the manifest declares every db filter this OctantVector writes, counted from the rows (contract 2)."""
     tmp, _, _, base = world
     m = json.loads((base / "manifest.json").read_text())
-    assert m["filters"] == {"db.length": {"min": 100.0, "max": 100.0}, "db.mods": {"choices": []}, "db.mapper": {}}
+    assert m["filters"] == {"db.length": {"min": 100.0, "max": 100.0}, "db.mods": {"choices": []},
+                            "db.ranked": {"choices": []}, "db.mapper": {}}
     maps = test_world.maps
     maps[1]["versions"][0]["diffs"][0].update(chroma=True, ne=True, me=True, cinema=True, vivify=True)
     maps[2]["versions"][0]["diffs"][0].update(chroma=True, ne=False, cinema=True)
+    maps[1].update(ranked=True, blRanked=False)
+    maps[1]["versions"][0]["diffs"][0].update(stars=4.58, blStars=5.01)
     write_world(tmp, maps[:30], [H(i) for i in range(1, 31)])
     new, diff = next_day(tmp_path, cfg)
     t = pq.read_table(new / "charts.parquet").to_pydict()
     mods = dict(zip(t["hash"], t["mods"]))
     every = ["Chroma", "Noodle Extensions", "Mapping Extensions", "Vivify"]  # in OctantVector's order, not by name
     assert mods[H(2)] == every and mods[H(3)] == ["Chroma"] and mods[H(4)] == []
-    declared = {"db.length": {"min": 100.0, "max": 100.0}, "db.mods": {"choices": every}, "db.mapper": {}}
+    ranked = dict(zip(t["hash"], t["ranked"]))
+    assert ranked[H(2)] == ["ScoreSaber"] and ranked[H(3)] == []  # BeatLeader gives stars, but the map is not ranked there
+    declared = {"db.length": {"min": 100.0, "max": 100.0}, "db.mods": {"choices": every},
+                "db.ranked": {"choices": ["ScoreSaber"]}, "db.mapper": {}}
     assert json.loads((new / "manifest.json").read_text())["filters"] == declared
     dm = json.loads((diff / "manifest.json").read_text())
     assert dm["filters"] == declared and dm["counts"]["replaced"] == 2
@@ -626,6 +633,22 @@ def test_the_mods_of_each_chart_and_the_filters_go_into_the_db_and_ride_a_diff(w
     assert json.loads((applied / "manifest.json").read_text())["filters"] == declared
     db = open_db(applied)
     assert db.filter_values["db.mods"][db.chart_pos[ck(H(2))]] == every
+
+
+def test_a_chart_is_ranked_where_its_map_is_ranked_and_it_has_stars():
+    """charts.parquet `ranked`: the leaderboards whose map flag is set and that give this difficulty stars. A ranked
+    map's other difficulties have no stars and are not ranked; a qualified map is not ranked."""
+    from octantvector.common import dbformat
+    from octantvector.generation.dbrelease import _chart_row
+    at = [c for c, _ in dbformat.CHART_COLS].index("ranked")
+    ranked = lambda d, m: _chart_row({"characteristic": "Standard", "difficulty": "Expert", **d}, m)[at]  # noqa: E731
+    both = {"ranked": True, "blRanked": True}
+    assert ranked({"stars": 4.58, "blStars": 5.01}, both) == ["ScoreSaber", "BeatLeader"]
+    assert ranked({"stars": 4.58}, both) == ["ScoreSaber"]
+    assert ranked({}, both) == []  # a difficulty the leaderboards did not rank
+    assert ranked({"stars": 0.0, "blStars": 5.01}, {"ranked": True}) == ["ScoreSaber"]  # 0 stars are stars
+    assert ranked({"stars": 4.58}, {"qualified": True}) == []
+    assert ranked({"stars": True}, both) == []
 
 
 def test_a_db_without_the_mods_column_opens_without_the_mods_filter(world, cfg, tmp_path):
@@ -648,7 +671,7 @@ def test_a_db_without_the_mods_column_opens_without_the_mods_filter(world, cfg, 
         open_db(base)
 
 
-@pytest.mark.parametrize("table, column", [("charts", "mods"), ("maps", "mapper_ids")])
+@pytest.mark.parametrize("table, column", [("charts", "mods"), ("charts", "ranked"), ("maps", "mapper_ids")])
 def test_a_base_without_a_filter_column_needs_a_full(world, cfg, tmp_path, table, column):
     _, _, _, base = world
     t = pq.read_table(base / f"{table}.parquet")

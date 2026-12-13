@@ -253,7 +253,7 @@ def _credits(view):
     return [x for x in c if isinstance(x, str)] if isinstance(c, list) else []
 
 
-TEXT_COLS = ("hash", "characteristic", "difficulty", "play_style", "mods")
+TEXT_COLS = ("hash", "characteristic", "difficulty", "play_style", "mods", "ranked")
 
 
 def _numbers(values):

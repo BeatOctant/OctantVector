@@ -23,6 +23,7 @@ METRICS）の保存した値。njs は BeatSaver のカタログに書かれた�
 `song_length`（MAP_METRICS）の保存した値で、測っていないマップ（計算していない、デコードできない）はカタログの値。カタログの
 値も、0 以下か有限でなければ（壊れたファイルなど）空にする。存在し得る長さは、どれほど長くてもそのまま入れる。版には、承認されたときに後から署名する（api.sign）。
 """
+import math
 import json
 import sys
 from datetime import datetime, timezone
@@ -75,7 +76,7 @@ def build(cfg, view_ids, calibration, log=sys.stderr, relations=()):
         md = m.get("metadata", {})  # 曲名は入れない: 特徴にしないため
         c["maps"][h] = (md.get("songAuthorName"), md.get("levelAuthorName"), _length(md.get("duration")),
                         v.get("createdAt") or m.get("uploaded"), list(mappers.accounts(m)))
-        c["charts"][h] = [_chart_row(d) for d in v.get("diffs", [])]
+        c["charts"][h] = [_chart_row(d, m) for d in v.get("diffs", [])]
     c["chart_metrics"] = _metrics(cfg, c["charts"], log)
     _map_metrics(cfg, c["maps"], log)
     current_of_key = {recs[h][0]["id"]: h for h in hashes}
@@ -123,14 +124,22 @@ def build(cfg, view_ids, calibration, log=sys.stderr, relations=()):
     return c
 
 
-def _chart_row(d):
-    """カタログの難易度 1 つ -> 譜面の行（dbformat.CHART_COLS の順）。カタログから入れるのは名前、njs、play_style、mods
-    だけ。mods は BeatSaver の難易度ごとの印（dbformat.MODS）で、印のキーがないのは使わない。測る列（MEASURED、nps を
+def _chart_row(d, m=None):
+    """カタログの難易度 1 つ（`m` はそのマップ）-> 譜面の行（dbformat.CHART_COLS の順）。カタログから入れるのは名前、njs、
+    play_style、mods、ranked だけ。mods は BeatSaver の難易度ごとの印（dbformat.MODS）で、印のキーがないのは使わない。
+    ranked はマップの印が真で、その難易度に星（数）があるリーダーボード（dbformat.RANKED）。測る列（MEASURED、nps を
     含む）とスイングの列は、あとで _metrics が埋める。"""
+    m = m or {}
     known = {"characteristic": d.get("characteristic"), "difficulty": d.get("difficulty"), "njs": _num(d.get("njs")),
              "play_style": charts.play_style(d.get("characteristic")),
-             "mods": [name for flag, name in dbformat.MODS if d.get(flag) is True]}
+             "mods": [name for flag, name in dbformat.MODS if d.get(flag) is True],
+             "ranked": [name for flag, stars, name in dbformat.RANKED if m.get(flag) is True and _star(d.get(stars))]}
     return tuple(known.get(c) for c, _ in dbformat.CHART_COLS)
+
+
+def _star(x):
+    """星の値として使える数か（bool と有限でないものを除く）。"""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 def _metrics(cfg, rows, log):

@@ -23,7 +23,8 @@ recommend(db, history, request, params) は 1 人のプレイヤーのために�
      ないマップは持たない。
   4. 候補は母集団の中だけ（契約1 の「絞り込み」、filters.py）: 絞り込みの値（params の `filters` に、要求の
      `handFilters` を id ごとに重ねる。手札の値が勝つ）で決まる譜面から、要求の `exclude` を除いたもの。好みの基準と
-     起点は、母集団の外にあっても基準に使う。使わなかった利用者の値の id は `ignoredFilters`、手札の値に置き換えた id は
+     起点は、母集団の外にあっても基準に使う。game の項目の集合は要求の `gameSets` から取り、集合のない game の項目は使わない。
+     使わなかった利用者の値の id は `ignoredFilters`、手札の値に置き換えた id は
      `overriddenFilters` で返す。player.outOfRange が exclude なら、`ceilingFeatures` のどれかでプレイヤーの上限を超える
      譜面と、`floorFeatures` のどれかで下限を下回る譜面（skill.ceilings。直近のクリアから）を外し、広げても戻さない。
      挑戦の狙いは、目標の近くが少なすぎれば、その中に残る一番難しい譜面を取る。母集団が空でもエラーにせず、あるだけ返す。
@@ -66,11 +67,12 @@ from ..common import charts as chartids
 from ..common.hands import view_keys
 from . import history as hist_mod
 from . import skill as skill_mod
-from ..common.filters import catalog, merge
+from ..common.filters import catalog, game_items, merge, uses_seed
 from ..common.params import AIMS, resolve, why_invalid
 from .filters import population
 
 TASTE_ROLES = ("music", "chart", "meta")
+GAME_IDS = frozenset(f.id for f in game_items())  # 集合を要求の `gameSets` で渡す絞り込み
 
 
 class RequestError(ValueError):
@@ -298,6 +300,15 @@ def _seed_chart(db, seed, replaced):
     return cur, db.chart_pos[key]
 
 
+def _game_sets(value):
+    """要求の `gameSets`: {game の id: [hash]}。一覧にない id は無視する。"""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(isinstance(v, list) and all(isinstance(h, str) for h in v) for v in value.values()):
+        raise RequestError("gameSets must be an object of hash lists")
+    return {k: [h.lower() for h in v] for k, v in value.items() if k in GAME_IDS}
+
+
 def _exclusions(db, exclude):
     maps, chart_rows = set(), set()
     for e in exclude or ():
@@ -376,16 +387,21 @@ def recommend(db, history, request, params=None):
         used, ignored_filters, overridden = merge(catalog(db.manifest), p["filters"], request.get("handFilters"))
     except ValueError as e:
         raise RequestError(str(e)) from None
-    if request.get("seed") is None:  # 起点のない要求では「起点と同じ」は絞れない: 使わずに知らせる
-        unseeded = [k for k, v in used.items() if isinstance(v, dict) and "sameAsSeed" in v]
+    if request.get("seed") is None:  # 起点のない要求では起点の値（"seed"）で絞れない: 使わずに知らせる
+        unseeded = [k for k, v in used.items() if uses_seed(v)]
         for k in unseeded:
             del used[k]
         ignored_filters = sorted(set(ignored_filters) | set(unseeded))
+    game_sets = _game_sets(request.get("gameSets"))
+    unsupplied = [k for k, v in used.items() if k in GAME_IDS and v != "include" and k not in game_sets]
+    for k in unsupplied:  # 集合を渡されていない game の項目は絞れない: 使わずに知らせる
+        del used[k]
+    ignored_filters = sorted(set(ignored_filters) | set(unsupplied))
     filt = (ignored_filters, overridden)
     chart_map = db.chart_map_array()
-    # 起点の行は絞り込み（`sameAsSeed`）にも要る。置き換えの記録は下で起点を読むときに付ける
+    # 起点の行は絞り込み（"seed" の値）にも要る。置き換えの記録は下で起点を読むときに付ける
     seed_row = _seed_chart(db, request["seed"], [])[1] if request.get("seed") is not None else None
-    pop, caps = population(db, hist, used, p, _today(), seed_row)
+    pop, caps = population(db, hist, used, p, _today(), seed_row, game_sets)
     pop &= ~_map_mask(db, ex_maps)[np.maximum(chart_map, 0)]
     pop[sorted(ex_charts)] = False
     pop_maps = np.zeros(len(db.hashes), bool)

@@ -5,16 +5,21 @@
 （runtime/filters.py の population）はどれも登録簿から引くので、項目を足すときはクラスを 1 つ書いて登録するだけでよい。
 プラグインにはまだ開いていない（OctantSpecs open.md V14）。
 
-項目は 2 つの元に分かれ、id の頭に元が付く:
+項目は 3 つの元に分かれ、id の頭に元が付く:
   player.*  プレイヤーとの関係。OctantVector が履歴と実力から毎回計算する（PlayerSet などの keep）
+  game.*    ゲーム側の事実（持っているマップなど）。OctantVector には分からないので、集合は呼ぶ側が要求の `gameSets` で
+            渡す（GameSet）。渡されなければ絞らず、ignoredFilters に入る（recommend）
   db.*      マップと譜面の属性。配布 DB の列（DbColumn）。DB のマニフェストの `filters` が出す項目を挙げる。意味、列、型、
             単位は契約2 の表で決まり、同じ id はどの DB でも同じ意味
 値の形は `type` で決まる:
   set     "exclude"（外す）・"include"（気にしない）・"only"（それだけ）のうち、項目の `modes` にあるもの
   range   {"min", "max"}（数、どちらも任意、両端を含む）。{} は絞らない。min か max があれば値のない行は外す
-  values  {"only": [文字列]}（どれかを持つ）、{"exclude": [文字列]}（どれも持たない）か {"sameAsSeed": true}（起点の譜面の値を
-          すべて持つ。ほかの値があってもよい。マップの項目なら起点のマップの値。起点に値がないか、起点のない要求では絞らない）。{} と {"exclude": []} は絞らない、
-          {"only": []} は何も残さない
+  values  比べ方（VALUE_OPS のうち項目の `ops` にあるもの）をキーにしたオブジェクト。比べ方の値は文字列の list か "seed"
+          （起点の譜面の値。マップの項目なら起点のマップの値）。比べ方を 2 つ以上書けば、すべてを満たす行だけを残す。
+            any   どれかを持つ行。値のない行は外す。{"any": []} は何も残さない
+            all   すべてを持つ行（ほかの値があってもよい）。{"all": []} は絞らない
+            none  どれも持たない行。値のない行は残す。{"none": []} は絞らない
+          "seed" の比べ方は、起点に値がなければ絞らない。起点のない要求では値ごと使わない（recommend と count が ignoredFilters に入れる）
 絞らない値は `type` で決まる（set は include、ほかは {}）。どの項目も既定は絞らない。
 DB を作る側（generation）と推薦側（runtime）が同じ登録簿を使うので、ここに置く。推薦側の計算（keep）は、runtime から
 渡される ctx（runtime/filters.py の Context）だけを使い、runtime を import しない。
@@ -25,9 +30,14 @@ import numbers
 import numpy as np
 
 PLAYER = "player"
+GAME = "game"
 DB = "db"
 UNITS = ("seconds", "days")
 SET_MODES = ("exclude", "include", "only")
+# values の比べ方。意味を変えずに名前を足して増やす（契約1 のマイナー版）
+VALUE_OPS = ("any", "all", "none")
+# values の比べ方の値で、起点の値を指すもの
+SEED = "seed"
 
 # 登録した項目 {id: Filter}。一覧の並びは登録の順（player の項目、続いて db の項目）
 REGISTRY = {}
@@ -50,6 +60,10 @@ def register(cls):
 
 def player_items():
     return [f for f in REGISTRY.values() if f.source == PLAYER]
+
+
+def game_items():
+    return [f for f in REGISTRY.values() if f.source == GAME]
 
 
 def db_items():
@@ -92,17 +106,31 @@ def _held_rows(db, fid, column):
     return cache[fid]
 
 
-def _values_mask(value, column):
-    """`column`（行ごとの値の組。_held_rows）のうち `value`（{"only"} か {"exclude"}）に合う行。"""
-    def has(v, wanted):
-        return bool(v & wanted)
-    if "only" in value:
-        wanted = set(value["only"])
-        return np.array([has(v, wanted) for v in column], bool)
-    if "exclude" in value:
-        wanted = set(value["exclude"])
-        return np.array([not has(v, wanted) for v in column], bool)
-    return np.ones(len(column), bool)
+def uses_seed(value):
+    """values の値が起点の値（"seed"）を使うか。起点のない要求では、その値は使えない。"""
+    return isinstance(value, dict) and any(v == SEED for v in value.values())
+
+
+def _values_mask(value, column, seed_held=None):
+    """`column`（行ごとの値の組。_held_rows）のうち `value`（比べ方 -> 値の list か "seed"）のすべてに合う行。
+    `seed_held` は起点の値の組（"seed" を使うときだけ要る）。起点に値がなければ、その比べ方は絞らない。"""
+    keep = np.ones(len(column), bool)
+    for op, listed in value.items():
+        if listed == SEED:
+            if not seed_held:
+                continue
+            wanted = frozenset(seed_held)
+        else:
+            wanted = frozenset(listed)
+        if op == "any":
+            keep &= np.array([bool(v & wanted) for v in column], bool)
+        elif op == "all":
+            if wanted:
+                keep &= np.array([wanted <= v for v in column], bool)
+        elif op == "none":
+            if wanted:
+                keep &= np.array([not (v & wanted) for v in column], bool)
+    return keep
 
 
 class Filter:
@@ -113,6 +141,7 @@ class Filter:
     label = None
     modes = None   # set だけ
     unit = None    # range だけ（UNITS のどれか）
+    ops = VALUE_OPS  # values だけ: 使える比べ方
 
     def listing(self):
         """一覧（契約3 の `Filter`）に出す形。db の項目は catalog が min・max・choices を足す。"""
@@ -121,6 +150,8 @@ class Filter:
             out["modes"] = list(self.modes)
         if self.unit:
             out["unit"] = self.unit
+        if self.type == "values":
+            out["ops"] = list(self.ops)
         return out
 
     def keep(self, ctx, value):
@@ -228,6 +259,24 @@ class OutOfRange(Filter):
         return keep
 
 
+class GameSet(Filter):
+    """ゲーム側の事実のマップの集合。集合は呼ぶ側が要求の `gameSets`（{id: [hash]}）で渡し、ctx.game_sets に入る。外すか、
+    それだけにする。マップを外すと、その譜面をすべて外す。集合のない要求では recommend がこの項目を使わない。"""
+    source = GAME
+    type = "set"
+    modes = SET_MODES
+
+    def keep(self, ctx, value):
+        return ctx.by_map(_set_mask(value, ctx.members(ctx.game_sets.get(self.id, ()))))
+
+
+@register
+class Installed(GameSet):
+    """持っているマップ（OctantPath では曲選択に入っているマップ）。"""
+    id = "game.installed"
+    label = {"en": "Installed maps", "ja": "持っているマップ"}
+
+
 class DbColumn(Filter):
     """配布 DB の列（契約2 の「絞り込みの項目」の表）。項目の意味と単位は変えない（変えるなら別の id にする）。
     `rows` は maps か charts、`column` はその表の列、`arrow` は列の parquet の型の名前（pyarrow）。値は open_db が読んで
@@ -247,19 +296,16 @@ class DbColumn(Filter):
             keep = _range_mask(value, np.array([np.nan if v is None else float(v) for v in column], np.float64))
         elif self.type == "set":
             keep = _set_mask(value, np.array([bool(v) for v in column], bool))  # 値のない行は偽
-        elif "sameAsSeed" in value:
-            keep = self._same_as_seed(ctx, column)
         else:
-            keep = _values_mask(value, column)
+            keep = _values_mask(value, column, self._seed_held(ctx, column) if uses_seed(value) else None)
         return ctx.by_map(keep) if self.rows == "maps" else keep
 
-    def _same_as_seed(self, ctx, column):
-        """起点の譜面（マップの項目なら起点のマップ）の値をすべて持つ行（ほかの値があってもよい）。起点がなければ絞らない。"""
+    def _seed_held(self, ctx, column):
+        """起点の譜面（マップの項目なら起点のマップ）の値の組。起点がなければ None。"""
         if ctx.seed_row is None:
-            return np.ones(len(column), bool)
+            return None
         at = ctx.seed_row if self.rows == "charts" else ctx.chart_map[ctx.seed_row]
-        held = column[at]
-        return np.array([held <= v for v in column], bool)
+        return column[at]
 
 
 @register
@@ -288,6 +334,23 @@ class Mods(DbColumn):
     def order(self):
         from .dbformat import MODS
         return [name for _, name in MODS]
+
+
+@register
+class Ranked(DbColumn):
+    """譜面をランクにしているリーダーボード（ScoreSaber、BeatLeader。BeatSaver のカタログのマップの印と難易度ごとの星、
+    dbformat.RANKED）。どれかなら any、両方なら all。"""
+    id = "db.ranked"
+    type = "values"
+    rows = "charts"
+    column = "ranked"
+    arrow = ("list<element: string>", "list<item: string>")
+    label = {"en": "Ranked", "ja": "ランク"}
+
+    @property
+    def order(self):
+        from .dbformat import RANKED
+        return [name for _, _, name in RANKED]
 
 
 @register
@@ -352,22 +415,21 @@ def why_bad_value(item, value):
             return f"{item['id']} has min above max"
         return None
     if kind == "values":
-        if len(value) > 1 or set(value) - {"only", "exclude", "sameAsSeed"}:
-            return f"{item['id']} takes one of only, exclude and sameAsSeed"
-        if "sameAsSeed" in value:
-            return None if value["sameAsSeed"] is True else f"{item['id']} takes sameAsSeed: true"
+        ops = item.get("ops", ())
+        if set(value) - set(ops):
+            return f"{item['id']} takes the ops {list(ops)}, got {sorted(value)}"
         for v in value.values():
-            if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
-                return f"{item['id']} takes a list of strings"
+            if v != SEED and (not isinstance(v, list) or not all(isinstance(s, str) for s in v)):
+                return f"{item['id']} takes a list of strings or {SEED!r} for each op"
         return None
     return f"{item['id']} has an unknown type {kind!r}"
 
 
 def catalog(manifest):
-    """この DB とこの OctantVector で使える項目の一覧（契約3 の `Filter` の形）: player の項目、続いて DB のマニフェストの
+    """この DB とこの OctantVector で使える項目の一覧（契約3 の `Filter` の形）: player の項目、game の項目、続いて DB のマニフェストの
     `filters` が出す、この OctantVector が知る db の項目（登録の順）。知らない db の id は出さない（新しい
     OctantVector が足した項目を、古い OctantVector が開いたとき）。マニフェストの min・max・choices を付ける。"""
-    out = [f.listing() for f in player_items()]
+    out = [f.listing() for f in player_items() + game_items()]
     declared = manifest.get("filters") if isinstance(manifest.get("filters"), dict) else {}
     for fid, f in db_items().items():
         if fid not in declared:

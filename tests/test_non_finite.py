@@ -22,7 +22,7 @@ def write(tmp_path, nps=None, genre=None):
     for i in range(6):
         c["maps"][H(i)] = ("artist", "mapper", 120.0, "2025-01-01", [])
         c["charts"][H(i)] = [("Standard", "Expert", (nps or {}).get(i, 5.0), 16.0, None, None, "Standard",
-                              *NO_MEASURED, [])]
+                              *NO_MEASURED, [], [])]
         a = 0.3 * i
         music[H(i)] = np.array([np.cos(a), np.sin(a)], np.float16)
         genres[H(i)] = np.array((genre or {}).get(i, [0.5, 0.5]), np.float16)
