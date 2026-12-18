@@ -312,3 +312,32 @@ def test_a_compressed_tar_is_refused_before_anything_is_extracted(world, tmp_pat
     assert not (host / "a").exists()
     # the same bytes uncompressed still import
     update.import_archive(tar, host / "a")
+
+
+def test_signing_again_rewrites_the_parts_and_leaves_no_stale_ones(world, tmp_path, monkeypatch, tmp_path_factory):
+    """Approving again with another key signs the folder again: the parts are written from the new folder, not reused,
+    and parts of the earlier split that the new one does not have are removed."""
+    _, _, _, base = world
+    keys = {}
+    for n in ("a", "b"):
+        path = tmp_path_factory.mktemp(n) / "k.pem"
+        keys[n] = (path, api.keygen(path))
+    monkeypatch.setattr(trusted_keys, "KEYS", {k["keyId"]: k["publicKey"] for _, k in keys.values()})
+    pub = tmp_path / "pub"
+    api.sign(base, keys["a"][0])
+    many = json.loads(index.build([base], pub, 0.01).read_text())["entries"][0]["parts"]
+    assert len(many) > 1
+    api.sign(base, keys["b"][0])
+    one = json.loads(index.build([base], pub, 1900).read_text())["entries"][0]
+    assert [p["name"] for p in one["parts"]] == ["2026.10.02.full.tar"]
+    assert sorted(p.name for p in pub.iterdir()) == ["2026.10.02.full.tar", "2026.10.02.full.tar.done", "index.json"]
+    with tarfile.open(pub / "2026.10.02.full.tar") as tar:
+        sig = tar.extractfile("2026.10.02/manifest.sig").read()
+    assert sig == (base / "manifest.sig").read_bytes()
+    assert json.loads(sig)["keyId"] == keys["b"][1]["keyId"]
+    again = json.loads(index.build([base], pub, 1900).read_text())["entries"][0]
+    assert again["sha256"] == one["sha256"]  # nothing changed: the same tar
+
+    api.sign(base, keys["a"][0])  # back to the split one: the single tar is not left beside its parts
+    idx = json.loads(index.build([base], pub, 0.01).read_text())["entries"][0]
+    assert sorted(p.name for p in pub.iterdir()) == sorted([p["name"] for p in idx["parts"]] + ["2026.10.02.full.tar.done", "index.json"])

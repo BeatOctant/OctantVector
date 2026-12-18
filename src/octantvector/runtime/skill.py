@@ -257,7 +257,11 @@ def ceilings(db, hist, p):
     なく今の実力に沿う。足りなければ PlayerData のクリア（プレイの多い順）でその数まで埋める。上限は `ceilingFeatures`
     のそれぞれの `ceilingPercentile`（下限は -inf）、下限は `floorFeatures` のそれぞれの中央値から `floorBelowMedian` を
     引いたもの（上限は inf）。両方にある指標は両方を持つ。クリアが `ceilingMinClears` より少ないプレイスタイルと、DB に
-    ないかクリアに値のない指標は、どちらも持たない。"""
+    ないかクリアに値のない指標は、どちらも持たない。
+    初見（`first_tries`）の失敗が `minFailsForCurve` 以上あり、クリアも 1 つはあるプレイスタイルでは、上限は百分位でなく、
+    初見のクリアをその指標だけでロジスティックに当てはめた曲線が `ceilingFirstTryChance` を与える値にする: 一度の
+    クリアは何度も挑んだ末のものでもあるので、クリアの百分位は、難しい譜面に挑み続ける人の上限を高くしすぎる。曲線が
+    指標とともに下がらないか、その値が初見の譜面の指標の範囲の外なら百分位のまま。"""
     tops = [f for f in p["ceilingFeatures"] if f in db.chart_metrics]
     bottoms = [f for f in p["floorFeatures"] if f in db.chart_metrics]
     if not tops and not bottoms:
@@ -265,6 +269,7 @@ def ceilings(db, hist, p):
     imported = [db.chart_pos[k] for k, _ in sorted(hist.imported_clears.items(), key=lambda kv: (-kv[1], kv[0]))]
     clears = [db.chart_pos[pl.chart] for pl in hist.plays
               if pl.plain and pl.chart is not None and pl.result == "clear"]
+    firsts = first_tries(db, hist)
     out = {}
     for style in sorted(set(db.play_styles)):
         rows = []
@@ -281,12 +286,50 @@ def ceilings(db, hist, p):
         if len(rows) < p["ceilingMinClears"]:
             continue
         cap = {}
+        tries = [(r, c) for r, c in firsts if db.play_styles[r] == style]
         for f in dict.fromkeys(tops + bottoms):
             v = db.chart_metrics[f][rows]
             v = v[np.isfinite(v)]
             if len(v):
-                cap[f] = (float(np.median(v)) - p["floorBelowMedian"] if f in bottoms else -np.inf,
-                          float(np.percentile(v, p["ceilingPercentile"])) if f in tops else np.inf)
+                top = np.inf
+                if f in tops:
+                    top = _first_try_ceiling(db.chart_metrics[f], tries, p)
+                    if top is None:
+                        top = float(np.percentile(v, p["ceilingPercentile"]))
+                cap[f] = (float(np.median(v)) - p["floorBelowMedian"] if f in bottoms else -np.inf, top)
         if cap:
             out[style] = cap
     return out
+
+
+def first_tries(db, hist):
+    """-> [(譜面の行, クリアだったか)]: 初見のプレイ。譜面の最初のプレイが素で（速度 1.0、修飾なし）クリアか失敗で
+    終わったもの。PlayerData にプレイのある譜面（OctantPath の前に遊んだ）は初見が分からないので入らない。最初の
+    プレイが途中終了か修飾ありの譜面も入らず、次のプレイでは代えない（もう初見ではない）。"""
+    before = set().union(*hist.imported.values()) if hist.imported else set()
+    seen, out = set(), []
+    for pl in hist.plays:
+        if pl.chart is None or pl.chart in seen:
+            continue
+        seen.add(pl.chart)
+        if pl.chart not in before and pl.plain and pl.result in ("clear", "fail"):
+            out.append((db.chart_pos[pl.chart], pl.result == "clear"))
+    return out
+
+
+def _first_try_ceiling(values, tries, p):
+    """初見 `tries` のクリアを指標 `values` で当てはめた曲線が `ceilingFirstTryChance` を与える指標の値。失敗が
+    `minFailsForCurve` に足りないか、クリアがないか、曲線が指標とともに下がらないか、その値が初見の譜面の指標の範囲
+    の外なら None: 範囲の外の値は当てはまりの悪い曲線を延ばしたもので（ほぼ平らな曲線では桁外れの値になる）、上限が
+    どの譜面よりも低くなりうる。"""
+    pts = [(values[r], c) for r, c in tries if np.isfinite(values[r])]
+    if sum(not c for _, c in pts) < p["minFailsForCurve"] or not any(c for _, c in pts):
+        return None
+    fit = _logistic(np.array([v for v, _ in pts]), np.array([c for _, c in pts], float))
+    if fit is None or not fit[1] < 0:
+        return None
+    a, b = fit
+    c = p["ceilingFirstTryChance"]
+    top = float((np.log(c / (1 - c)) - a) / b)
+    lo, hi = min(v for v, _ in pts), max(v for v, _ in pts)
+    return top if lo <= top <= hi else None

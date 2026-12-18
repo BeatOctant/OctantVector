@@ -41,7 +41,10 @@ DEFAULTS = {
     "ceilingFeatures": ["pass"],   # 仮: 上限を決める譜面の指標（1 人の失敗を一番よく当てたのは Pass。Movement は
                                    # ほとんど足さず、同時に画面にあるノーツ（nps x ジャンプの時間）は、何も外さない
                                    # ほど高くしない限り遊びたい譜面を外した）。DB にない指標は使わない
-    "ceilingPercentile": 97,       # 仮: 上限は直近のクリアのこの百分位（90 では遊んでいる譜面の半分が外れた）
+    "ceilingPercentile": 97,       # 仮: 上限は直近のクリアのこの百分位（90 では遊んでいる譜面の半分が外れた）。初見の
+                                   # 失敗が minFailsForCurve に足りるプレイスタイルでは、代わりに ceilingFirstTryChance
+    "ceilingFirstTryChance": 0.3,  # 仮: 上限は、初見のクリアをその指標で当てはめた曲線がこのクリアの見込みを与える値
+                                   # （テスターの初見の 7 割は上限の外で、外のクリアは 5%、内は 55%）
     "floorFeatures": [],           # 下限を決める譜面の指標（NJS の下限は、同時に画面にあるノーツより失敗の当たりが
                                    # 悪く、多く外した）
     "floorBelowMedian": 3.0,       # 仮: 下限は直近のクリアの中央値からこれを引いたもの
@@ -80,6 +83,7 @@ BOUNDS = {
     "challengeClearChance": (0.001, 0.999, False),  # log(c / (1 - c)) が有限のままであること（skill.py）
     "warmupScale": (0, 100, False),
     "ceilingPercentile": (0, 100, False),
+    "ceilingFirstTryChance": (0.001, 0.999, False),  # log(c / (1 - c)) が有限のままであること（skill.py）
     "floorBelowMedian": (0, 1e6, False),
     "ceilingMinClears": (1, 10**6, True),
 }

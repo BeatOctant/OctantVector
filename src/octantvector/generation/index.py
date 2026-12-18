@@ -75,9 +75,12 @@ def build(folders, out, part_size_mb, publish_url=None, allow_unsigned=False, tr
     entries = []
     for m, folder in chain(folders, allow_unsigned, trusted_keys):
         name = f"{m['dbVersion']}.{m['kind']}.tar"
-        if not (pub / f"{name}.done").exists():
-            _write_parts(folder, pub, name, limit)
-        info = json.loads((pub / f"{name}.done").read_text())
+        src = _source(folder)
+        done = pub / f"{name}.done"
+        info = json.loads(done.read_text()) if done.exists() else None
+        if not info or info.get("source") != src or info.get("limit") != limit:
+            _write_parts(folder, pub, name, limit, src)
+            info = json.loads(done.read_text())
         entries.append({"dbVersion": m["dbVersion"], "schemaVersion": m["schemaVersion"], "kind": m["kind"],
                         "baseDbVersion": m.get("baseDbVersion"), "calibrationId": m["calibrationId"],
                         "builtAt": m["builtAt"], "size": info["size"], "sha256": info["sha256"],
@@ -103,7 +106,20 @@ def write_tar(folder, path):
                 tar.addfile(ti, fh)
 
 
-def _write_parts(folder, pub, name, limit):
+def _source(folder):
+    """版のフォルダの中身の指紋: manifest.json（ほかのファイルの SHA-256 を持つ）と manifest.sig（files に載らない）。
+    承認し直して署名が変わると変わり、書いた部分を使い回さない。"""
+    h = hashlib.sha256()
+    for f in ("manifest.json", signing.SIG):
+        p = Path(folder) / f
+        h.update(f.encode() + b"\0")
+        h.update(p.read_bytes() if p.is_file() else b"")
+        h.update(b"\0")
+    return "sha256:" + h.hexdigest()
+
+
+def _write_parts(folder, pub, name, limit, source):
+    (pub / f"{name}.done").unlink(missing_ok=True)  # 途中で止まっても、前の .done が新しい部分を指さない
     tmp = pub / f"{name}.tmp"
     write_tar(folder, tmp)
     whole, parts, n = hashlib.sha256(), [], 0
@@ -127,4 +143,9 @@ def _write_parts(folder, pub, name, limit):
     if len(parts) == 1:  # 分けずに済むときは、手渡しの tar（pack）と同じ名前の 1 ファイル
         (pub / parts[0]["name"]).replace(pub / name)
         parts[0]["name"] = name
-    (pub / f"{name}.done").write_text(json.dumps({"size": total, "sha256": "sha256:" + whole.hexdigest(), "parts": parts}))
+    keep = {p["name"] for p in parts}
+    for old in [pub / name, *pub.glob(f"{name}.part*")]:  # 前に書いた分け方の残り（前より部分が少ないときなど）
+        if old.name not in keep:
+            old.unlink(missing_ok=True)
+    (pub / f"{name}.done").write_text(json.dumps({"size": total, "sha256": "sha256:" + whole.hexdigest(), "parts": parts,
+                                                  "source": source, "limit": limit}))

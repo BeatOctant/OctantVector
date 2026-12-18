@@ -768,6 +768,38 @@ def test_the_ceiling_follows_the_recent_clears_and_takes_playerdata_only_when_to
     assert ceilings(db, parse(db, new[:2]), p) == {}
 
 
+def test_the_ceiling_comes_from_the_first_tries_once_enough_of_them_failed(tmp_path):
+    from octantvector.runtime.skill import ceilings, first_tries
+    db = ceiling_db(tmp_path, with_metric=False)
+    p = resolve({"ceilingFeatures": ["pass"], "ceilingPercentile": 100, "ceilingMinClears": 3, "minFailsForCurve": 5,
+                 "ceilingFirstTryChance": 0.5})
+    at = lambda k: f"2026-10-{k + 1:02d}T00:00:00Z"
+    # first tries: pass 0..5 cleared but 4, 4 and 6..11 failed: the clear chance crosses 0.5 near 4.5
+    hist = [play(i, "Expert", "fail" if i == 4 or i > 5 else "clear", at(i)) for i in range(12)]
+    # cleared later after failing first: not a first try, and the clears' top (pass 30) does not count
+    hist += [play(30, "Expert", "fail", at(20)), play(30, "Expert", "clear", at(21))]
+    assert len(first_tries(db, parse(db, hist))) == 13
+    top = ceilings(db, parse(db, hist), p)["Standard"]["pass"][1]
+    assert top == pytest.approx(4.5, abs=0.01)
+    # a first play quit, modified or played before OctantPath is not a first try, and no later play replaces it
+    more = [play(20, "Expert", "quit", at(22)), play(20, "Expert", "fail", at(23)),
+            play(21, "Expert", "fail", at(22), modifiers={"speed": 1.0, "noFail": True}),
+            play(22, "Expert", "fail", at(23)),
+            {"type": "imported_play", "hash": H(22), "characteristic": "Standard", "difficulty": "Expert", "count": 3,
+             "at": "2026-09-01T00:00:00Z"}]
+    assert len(first_tries(db, parse(db, hist + more))) == 13
+    # fewer failed first tries than minFailsForCurve: the percentile of the recent clears
+    assert ceilings(db, parse(db, hist), {**p, "minFailsForCurve": 9})["Standard"]["pass"][1] == 30.0
+    # the first tries clear more as pass grows: the curve does not fall, so the percentile
+    fails = [play(i, "Expert", "fail", at(i)) for i in range(6)] + [play(30 + k, "Expert", at=at(20 + k)) for k in range(3)]
+    assert ceilings(db, parse(db, fails), p)["Standard"]["pass"][1] == 32.0
+    # one first-try clear among the fails: the flat curve reaches 0.5 below every chart played,
+    # so the percentile
+    flat = [play(i, "Expert", "clear" if i == 3 else "fail", at(i)) for i in range(11)]
+    flat += [play(30 + k, "Expert", r, at(20 + 2 * k + j)) for k in range(3) for j, r in enumerate(("fail", "clear"))]
+    assert ceilings(db, parse(db, flat), p)["Standard"]["pass"][1] == 32.0
+
+
 def test_the_floor_drops_charts_slower_than_the_recent_clears_by_more_than_the_margin(tmp_path):
     db = ceiling_db(tmp_path, njs=lambda i: 10.0 if i % 2 else 16.0)  # odd maps slow
     hist = [like(0)] + [play(i, "Expert", at=f"2026-10-{i // 2 + 1:02d}T00:00:00Z") for i in range(0, 40, 2)]
