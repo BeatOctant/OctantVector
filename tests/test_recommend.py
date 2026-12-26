@@ -313,6 +313,44 @@ def test_like_removed_is_back_to_no_favorite_not_a_dislike(db):
     assert describe(db, [like(1), play(1), removed, again])["likedMaps"] == 1  # back on a later day
 
 
+def test_good_rating_is_a_liked_mark_per_chart_and_bad_is_not_used(db):
+    """OctantSpecs law 4.1: the latest Good of a chart counts like a favourite (liked once cleared, a goal before);
+    Bad and none only take a Good back and are never a dislike."""
+    def rate(i, value, diff="Hard", at="2026-10-01T00:02:00Z"):
+        return {"type": "rating", "hash": H(i), "characteristic": "Standard", "difficulty": diff, "value": value,
+                "at": at}
+    def n(ev):
+        return describe(db, ev)["likedMaps"]
+    assert n([play(1), rate(1, "good")]) == 1
+    assert n([play(1), rate(1, "bad")]) == 0
+    assert n([play(1), rate(1, "good"), rate(1, "none", at="2026-10-01T00:03:00Z")]) == 0  # taken back
+    assert n([play(1), rate(1, "good"), rate(1, "bad", at="2026-10-01T00:03:00Z")]) == 0  # the latest one wins
+    assert n([play(1), rate(1, "bad"), rate(1, "good", "Expert")]) == 1  # per chart: another chart's Good stays
+    assert n([play(1), like(1), rate(1, "bad")]) == 1  # Bad does not take a favourite back
+    goal = [play(1, result="fail"), rate(1, "good")]
+    assert n(goal) == 0 and recommend(db, goal, {"count": 3})["items"] == []  # uncleared: a goal
+
+
+def test_practice_plays_are_played_maps_and_a_mark_when_repeated_but_not_skill(db):
+    """OctantSpecs law 4.1: a practice-mode play makes the map played (player.known, the days since played); practising
+    a map twice or more, whatever the result, is a mark like a favourite; a practice play is never a clear or a skill
+    sample."""
+    import datetime
+    def practice(i, result="clear", at="2026-10-05T00:00:00Z"):
+        return {"type": "practice_play", "hash": H(i), "characteristic": "Standard", "difficulty": "Hard",
+                "result": result, "modifiers": {"speed": 1.0, "noFail": False}, "practice": {"startSongTime": 30},
+                "at": at}
+    hist = parse(db, [practice(2), practice(2, at="2026-10-08T00:00:00Z"), play(3), practice(3), practice(4)])
+    assert H(4) in hist.known() and hist.plays == [p for p in hist.plays if p.hash == H(3)]
+    # practised twice and never cleared: a goal, which player.known leaves out like any goal
+    assert hist.liked() == set() and hist.goals() == {H(2)} and hist.counts[H(2)]["finished"] == 0
+    days = hist.days_since_played(datetime.date(2026, 10, 10))
+    assert days[H(2)] == 2.0 and days[H(3)] == 5.0  # the later practice counts for map 3 too
+    assert describe(db, [play(1), practice(1, at="2026-10-03T00:00:00Z")])["likedMaps"] == 0  # once: not a return
+    twice = [play(1), practice(1, "quit", at="2026-10-01T01:00:00Z"), practice(1, "restart", at="2026-10-01T02:00:00Z")]
+    assert describe(db, twice)["likedMaps"] == 1  # cleared and practised twice, even if never to the end
+
+
 def test_liked_maps_goals_and_challenges(db):
     """OctantSpecs law 4.1: liked needs a clear; a mark on an uncleared map is a goal; uncleared repeats are neither."""
     def n(ev):

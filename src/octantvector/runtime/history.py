@@ -38,6 +38,7 @@ class History:
     imported: dict = field(default_factory=dict)  # hash -> その imported_play の出来事が指す、DB での譜面のキー
     imported_clears: dict = field(default_factory=dict)  # `cleared` のある imported_play の出来事の、DB での譜面のキー -> PlayerData のプレイ回数
     unknown: int = 0                              # DB にないマップの出来事
+    practiced: dict = field(default_factory=dict)  # hash -> 練習モードで最後に遊んだ日（UTC の日付）
 
     def liked(self):
         """好意のマップ（法 4.1）。"""
@@ -48,7 +49,7 @@ class History:
         return {h for h, s in self.counts.items() if likes.classify(s) == "goal"}
 
     def known(self):
-        """遊んだマップ（絞り込み player.known）: プレイ、お気に入り、投票、導入前の記録のどれかがあるマップのうち、目標で
+        """遊んだマップ（絞り込み player.known）: プレイ（練習モードを含む）、お気に入り、投票、導入前の記録のどれかがあるマップのうち、目標で
         ないもの。投票だけで遊んだ記録のないマップ（導入前に投票したか、履歴が消えたもの）も入る。削除だけのマップは
         入らない。"""
         return {h for h, s in self.counts.items() if _marked(s)} - self.goals()
@@ -63,11 +64,13 @@ class History:
 
     def days_since_played(self, today):
         """{hash: 最後に遊んでから `today`（UTC の日付）までの日数}（絞り込み player.daysSincePlayed）。途中終了も数える。
-        遊んだ記録（play）がなく、ほかの印（お気に入り、投票、導入前の記録）だけがあるマップは、いつ遊んだか分からない
+        練習モードのプレイも遊んだ日に数える。遊んだ記録（play・practice_play）がなく、ほかの印（お気に入り、投票、導入前の記録）だけがあるマップは、いつ遊んだか分からない
         ので無限大。何の印もないマップは入らない。"""
         last = {}
         for pl in self.plays:
             last[pl.hash] = max(last.get(pl.hash, ""), pl.at[:10])
+        for h, day in self.practiced.items():
+            last[h] = max(last.get(h, ""), day)
         out = {}
         for h, s in self.counts.items():
             if h in last:
@@ -78,7 +81,7 @@ class History:
 
 
 def _marked(s):
-    return bool(s["play"] or s["favorite"] or s["upvote"] or s["downvote"] or s["pd_playcount"])
+    return bool(s["play"] or s["practice"] or s["favorite"] or s["upvote"] or s["downvote"] or s["pd_playcount"] or s["good"])
 
 
 def _plain(e):
@@ -108,10 +111,11 @@ def utc(at):
 
 def parse(db, events):
     hist, seen = History(), set()
-    votes, first_clear = {}, {}
+    votes, ratings, first_clear = {}, {}, {}
     for e in sorted(events or (), key=lambda e: utc(e.get("at"))):
         t, h = e.get("type"), e.get("hash")
-        if not h or t not in ("upvote", "downvote", "like", "like_removed", "play", "user_delete", "recommendation", "imported_play"):
+        if not h or t not in ("upvote", "downvote", "like", "like_removed", "play", "practice_play", "user_delete", "recommendation",
+                             "imported_play", "rating"):
             continue
         if t == "recommendation":  # 好みの signal には使わない（法 4.1）
             continue
@@ -121,13 +125,15 @@ def parse(db, events):
             continue
         s = hist.counts.setdefault(cur, {"favorite": 0, "upvote": 0, "play": 0, "finished": 0, "failed": 0,
                                          "quit": 0, "deleted": 0, "pd_playcount": 0, "returned": 0,
-                                         "downvote": 0})
+                                         "downvote": 0, "good": 0, "practice": 0})
         if t in ("upvote", "downvote"):
             votes[cur] = t  # 最後の投票が勝つ（votedSongs.json も上書きする）
         elif t == "like":
             s["favorite"] = 1
         elif t == "like_removed":  # お気に入りでなくなっただけで、嫌いではない。最後の like/like_removed が勝つ
             s["favorite"] = 0
+        elif t == "rating":  # 譜面ごとに最後の印が勝つ。bad と none は今は使わない（法 4.1）
+            ratings[(cur, e.get("characteristic"), e.get("difficulty"))] = e.get("value")
         elif t == "imported_play":
             s["pd_playcount"] += int(e.get("count") or 0)
             key = chartids.key(cur, e.get("characteristic"), e.get("difficulty"))
@@ -137,6 +143,9 @@ def parse(db, events):
                     hist.imported_clears[key] = hist.imported_clears.get(key, 0) + int(e.get("count") or 0)
         elif t == "user_delete":
             s["deleted"] += 1
+        elif t == "practice_play":  # 遊んだマップ・最後に遊んだ日・好意の印（何度も練習した）に数え、実力には使わない（法 4.1）
+            s["practice"] += 1
+            hist.practiced[cur] = max(hist.practiced.get(cur, ""), str(e.get("at", ""))[:10])
         else:
             res = e.get("result")
             s["play"] += 1
@@ -151,4 +160,7 @@ def parse(db, events):
     for h, v in votes.items():
         hist.counts[h]["upvote"] = int(v == "upvote")
         hist.counts[h]["downvote"] = int(v == "downvote")
+    for (h, _, _), v in ratings.items():
+        if v == "good":
+            hist.counts[h]["good"] = 1  # 譜面のどれかが Good ならマップに Good がある
     return hist

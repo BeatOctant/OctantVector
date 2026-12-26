@@ -1,9 +1,9 @@
 """プレイヤー自身のデータで、どのマップを好意的（正例）とみなすか（OctantSpecs 法 4.1）。
 
 決まり（`classify`）:
-  liked        一度でもクリアし、お気に入りか Upvote（どちらか一方でよい）があるか、最初のクリアより
-               後の日にまた遊んだ
-  goal         まだクリアしていないマップのお気に入りか Upvote: 好みには入れず、挑戦用に取っておく
+  liked        一度でもクリアし、お気に入りか Upvote か Good（譜面のどれかの最後の rating）か、練習モードで
+               MIN_PRACTICE_PLAYS 回以上遊んだ印（どれか 1 つでよい）があるか、最初のクリアより後の日にまた遊んだ
+  goal         まだクリアしていないマップのお気に入りか Upvote か Good か練習の印: 好みには入れず、挑戦用に取っておく
   challenging  クリアしないまま MIN_CHALLENGE_PLAYS 回以上失敗した: 難しさの手がかりにだけ使う
   None         それ以外（1 回きりのクリア、途中終了、失敗、未プレイ）: ラベルなし。負例にはしない
 数えるプレイはクリアか失敗で終わったもの。途中終了（曲の途中でやめる）とやり直しは数えない。
@@ -13,12 +13,14 @@
 `at`（UTC）の日付。
 """
 MIN_CHALLENGE_PLAYS = 2  # OctantSpecs 法 4.1 の「繰り返し」
+MIN_PRACTICE_PLAYS = 2  # 練習モードで何度も遊んだら、お気に入りと同じ印とみなす（結果は問わない。OctantSpecs 法 4.1）
 
 
 def classify(s: dict):
     """s: history.py が持つ 1 マップ分の数（`returned`: 最初のクリアより後の日のクリアか失敗）。
     -> "liked" | "goal" | "challenging" | None（OctantSpecs 法 4.1）。"""
-    marked = bool(s.get("favorite") or s.get("upvote"))
+    marked = bool(s.get("favorite") or s.get("upvote") or s.get("good")
+                  or s.get("practice", 0) >= MIN_PRACTICE_PLAYS)
     if s.get("finished", 0):
         return "liked" if marked or s.get("returned") else None
     if s.get("play", 0) == 0 and s.get("pd_playcount", 0):  # OctantPath の前にクリアしたかは分からない
